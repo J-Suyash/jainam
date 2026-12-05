@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.1.0-alpha.3
+
+Fixes the local database rejection reported on Linux:
+
+- Databases stamped with a known older schema are now recognised even when they
+  still contain obsolete barcode-reservation tables from an earlier build.
+  They are migrated in place to schema 4; existing rows are preserved and the
+  file is never reset or replaced.
+- Verified against a copy of the real affected database: migration to schema 4,
+  new completion tables present, obsolete tables retained, `integrity_check`
+  returned `ok`, and a second open succeeded. The original file was not touched.
+- Added a regression test for this exact legacy layout and reopen path.
+
+Validation: 240 isolated tests pass, formatting is clean, and Linux debug/release
+builds succeed. Adds a rebuilt **Linux x86-64** binary asset. **Windows was not
+rebuilt** because builds are made only on explicit request; the alpha.2 Windows
+binary predates this migration fix and should not be used with an older database.
+Full accounting, authentication, remote sync, printing and undo remain deferred.
+
+## 0.1.0-alpha.2
+
+Adds prebuilt binaries for the validated alpha.1 source:
+
+- **Windows x86-64**: portable release ZIP with the executable plus the required
+  `runtime-shaders/` folder. Temporary isolated GPUI shader-path patch; Windows
+  compile/PE/package verified, not runtime-tested on Windows.
+- **Linux x86-64**: optimized release tarball. ELF/format and dynamic
+  dependencies checked; this exact package was not launched during packaging.
+
+Both binaries contain program code only. No shop database, UI drafts, catalogs,
+exports, screenshots or credentials are included. SHA-256 hashes are listed in
+the release notes and package `BUILD-INFO.txt`.
+
+Windows will be rebuilt only when explicitly requested; this request is that
+exception. Further pushes/releases remain source-only unless a new binary is
+asked for.
+
+Validation remains 239 passing isolated tests, clean formatting and a successful
+Linux desktop build. Manual GUI/scanner checks and independent backups of real
+data are still required. Full accounting, authentication, remote sync, label
+printing and undo remain deferred.
+
 ## 0.1.0-alpha.1
 
 - Native offline purchase entry with atomic completion, stock differences,

@@ -1946,14 +1946,20 @@ fn migrate(connection: &mut Connection) -> Result<(), StorageError> {
             return Err(StorageError::ForeignDatabase);
         }
     } else {
-        let matches = match stamped_version {
-            1 => is_schema(&tables, &V1_TABLES),
-            2 => is_schema(&tables, &V2_TABLES),
-            3 => is_schema(&tables, &V3_TABLES),
-            4 => is_schema(&tables, &V4_TABLES),
+        // A stamped version is trusted for forward migration, but it must still
+        // contain all core tables for that version. Additional legacy tables are
+        // tolerated: an earlier build created barcode-reservation tables that a
+        // later build no longer uses. Requiring an exact table set would reject
+        // the application's own older databases and could tempt a destructive
+        // reset. Unknown unstamped layouts remain foreign and are never written.
+        let has_core = match stamped_version {
+            1 => contains_schema(&tables, &V1_TABLES),
+            2 => contains_schema(&tables, &V2_TABLES),
+            3 => contains_schema(&tables, &V3_TABLES),
+            4 => contains_schema(&tables, &V4_TABLES),
             _ => false,
         };
-        if !matches {
+        if !has_core {
             return Err(StorageError::ForeignDatabase);
         }
         stamped_version
@@ -1997,6 +2003,14 @@ fn is_schema(tables: &[String], expected: &[&str]) -> bool {
             .iter()
             .zip(expected.iter())
             .all(|(actual, wanted)| actual == wanted)
+}
+
+/// Every core table exists. Used only for databases carrying our version stamp;
+/// obsolete tables from earlier builds are allowed to remain.
+fn contains_schema(tables: &[String], expected: &[&str]) -> bool {
+    expected
+        .iter()
+        .all(|wanted| tables.iter().any(|actual| actual == wanted))
 }
 
 // ---------------------------------------------------------------------------

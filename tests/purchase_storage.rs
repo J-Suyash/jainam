@@ -948,3 +948,51 @@ fn created_on_add_identity_and_item_link_flow_through_revisions_and_history() {
         change.field == "item_id" && change.after.as_deref() == Some(expected_item_id.as_str())
     }));
 }
+
+const V2_SCHEMA: &str = include_str!("../migrations/0002_purchase_documents.sql");
+const V3_SCHEMA: &str = include_str!("../migrations/0003_purchase_item_commands.sql");
+
+#[test]
+fn stamped_v3_with_obsolete_barcode_tables_migrates_without_reset_or_data_loss() {
+    let database = TempDb::new();
+    let party_id = Uuid::new_v4();
+    {
+        let raw = database.raw();
+        raw.execute_batch(V1_SCHEMA).unwrap();
+        raw.execute_batch(V2_SCHEMA).unwrap();
+        raw.execute_batch(V3_SCHEMA).unwrap();
+        // Exact historical leftovers produced by the earlier reservation build.
+        raw.execute_batch(
+            "CREATE TABLE device_barcode_blocks (device_id TEXT, block_start INTEGER);
+             CREATE TABLE pending_barcode_reservation_requests (id TEXT, requested_at_ms INTEGER);
+             PRAGMA user_version = 3;",
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT INTO parties (id, name, created_at_ms, updated_at_ms)
+             VALUES (?1, 'Kept Supplier', 1, 1)",
+            [party_id.to_string()],
+        )
+        .unwrap();
+    }
+
+    let store = LocalStore::open(database.path())
+        .expect("a stamped older layout with obsolete tables must migrate, not be rejected");
+    assert_eq!(store.schema_version().unwrap(), 4);
+    let matches = store.search_purchase_parties("Kept Supplier", 10).unwrap();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].party_id, party_id);
+    drop(store);
+
+    // Reopening must also accept the remaining obsolete tables, otherwise the
+    // first successful migration would still lock the user out next launch.
+    let store = LocalStore::open(database.path()).unwrap();
+    assert_eq!(store.schema_version().unwrap(), 4);
+    assert_eq!(
+        store
+            .search_purchase_parties("Kept Supplier", 10)
+            .unwrap()
+            .len(),
+        1
+    );
+}
