@@ -1,0 +1,42 @@
+# Jainam Book House inventory
+
+Native Rust/GPUI purchase-entry preview for Jainam Book House, laid out for approximately 1366×768 desktop monitors.
+
+The page has editable supplier and item details, percentage or per-unit rupee discounts, mirrored SGST/CGST or exclusive IGST, separate manual MRP/selling price, and immediate price previews. Bill adjustments do not change item rates. Raw session inputs are saved in a separate local UI-draft SQLite database; named typed purchase drafts can be saved to and reopened from the inventory database. Neither draft save posts stock or accounts. New items are created only on explicit Add; blank local barcodes use the next `J` + six-digit code beginning at `J100000`.
+
+**Complete bill** atomically saves a frozen purchase revision, updates local stock, records supplier payable/payments and recoverable input GST, and updates item HSN/MRP/selling defaults. Cash defaults fully paid and Credit unpaid; partial and split-source payments are editable. Completed bills can be revised: only differences from the last completion affect stock/balances, and prior revisions remain in History. Duplicate invoices require confirmation. Full accounting is marked **pending**; no server is required.
+
+New suppliers are saved and linked automatically inside bill completion; the separate supplier-save button is optional. Existing suppliers must be selected explicitly rather than merged by name. Nonblank GSTIN, 10-digit Indian mobile number, and email are validated on supplier save/completion; all three are optional. GSTIN is trimmed/uppercased and checked against the required format, not verified online or checked against a checksum algorithm. Dates accept day-first dotted/slashed two- or four-digit years; `26` means `2026` (two-digit years map to 2000–2099). Autocomplete popups align to their own input; saved bills are searched by invoice or supplier, without a recent-drafts list.
+
+## Run
+
+```sh
+cargo run --features desktop
+```
+
+The local database and missing parent directories are created automatically in the platform's app-data directory. Set `JAINAM_DB_PATH` to reuse a particular existing file. An open failure shows the exact error/path with **Retry local database**; it never resets the file or silently switches to another database. Raw session autosave is a separate sibling SQLite file.
+
+Run the storage, exact-money, and pricing tests without desktop system dependencies:
+
+```sh
+cargo test --lib
+```
+
+## Keyboard
+
+- `Tab` / `Shift+Tab`: move between inputs and controls.
+- `Enter` in barcode: move to item name, never add or post automatically.
+- `Ctrl+Enter`: explicitly add the current item.
+- `Ctrl+F`: invoice search. `Ctrl+S`: save the local draft.
+- `Ctrl+Backspace`: delete the previous word (or selection). `Ctrl+A`, then Backspace: clear the field.
+- Normal typing, minus signs, decimal points, arrows, selection and clipboard shortcuts remain text-editing operations.
+
+## Still unfinished
+
+Full double-entry accounting/opening balances, user-facing undo, multi-device sync and three-way conflict review, login, and label printing are not implemented. Supplier balances currently cover this app's completed purchases/payments only, not opening balances or a full general ledger. Payment edits in an unfinished bill remain in raw session autosave until completion; named draft save does not yet include payment preparation. Cross-device duplicate barcodes are handled by the owner. Windows packages are compile-verified, not Windows runtime-tested; GUI/input testing is manual.
+
+## Repository privacy and releases
+
+Only application source, schema/migrations, build helpers and synthetic tests are published. No SQLite files, session drafts, shop records, exports, reference catalogs, screenshots or credentials are included. The [migrations](migrations/) create a fresh local database; they do not contain shop data. Local planning documents and agent settings are not published.
+
+Releases are prereleases until manually validated. Windows builds are made **only on explicit request**, never automatically on push or release. The current source release does not bundle an older Windows binary.

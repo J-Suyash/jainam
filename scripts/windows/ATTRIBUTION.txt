@@ -1,0 +1,18 @@
+Third-party components
+======================
+
+gpui 0.2.2 and its support crates
+  Author: Zed Industries
+  License: Apache-2.0
+  Source: https://crates.io/crates/gpui/0.2.2
+  Runtime HLSL files are copied verbatim from that crate when packaging Windows.
+
+TEMPORARY PATCH: scripts/windows/gpui-shader-path.patch changes the debug shader
+lookup to <exe-dir>/runtime-shaders/<shader>, rather than a build-machine path.
+It does not change shader source or rendering logic. The dependency is patched
+in an isolated build snapshot; the registry copy is not modified.
+
+Other dependencies and exact versions are listed in Cargo.lock. The vendored
+xattr compatibility patch retains its upstream MIT/Apache license files.
+
+Application: Jainam Book House inventory preview (in-house).

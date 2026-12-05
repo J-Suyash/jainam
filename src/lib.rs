@@ -1,0 +1,10 @@
+pub mod money;
+pub mod pricing;
+pub mod printing;
+pub mod purchase_completion;
+#[path = "ui/purchase_entry/date.rs"]
+pub mod purchase_date;
+pub mod purchase_document;
+pub mod storage;
+pub mod supplier_validation;
+pub mod ui_drafts;

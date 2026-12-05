@@ -1,0 +1,27 @@
+[package]
+name = "jainam-inventory"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = []
+desktop = ["dep:gpui"]
+
+[[bin]]
+name = "jainam-inventory"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[dependencies]
+gpui = { version = "0.2.2", optional = true }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+uuid = { version = "1.27.0", features = ["v4", "v5", "serde"] }
+serde_json = "1.0.154"
+serde = { version = "1.0", features = ["derive"] }
+rust_decimal = "1.43.0"
+
+[patch.crates-io]
+# GPUI 0.2.2 pulls xattr 0.2.3, which expects ENOATTR on Linux.
+# Linux reports a missing attribute as ENODATA; this local patch keeps the
+# upstream xattr API and fixes only that errno alias.
+xattr = { path = "vendor/xattr" }

@@ -1,0 +1,28 @@
+--- a/gpui-0.2.2/src/platform/windows/directx_renderer.rs	2006-07-24 06:51:28.000000000 +0530
++++ b/gpui-0.2.2/src/platform/windows/directx_renderer.rs	2026-12-05 15:58:13.789420690 +0530
+@@ -1516,8 +1516,23 @@
+ 
+             let mut compile_blob = None;
+             let mut error_blob = None;
+-            let shader_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+-                .join(&format!("src/platform/windows/{}", shader_name))
++            // Jainam Windows preview patch: compile the HLSL from the portable
++            // `runtime-shaders/` folder next to the executable instead of the
++            // build-time CARGO_MANIFEST_DIR (which does not exist on the user's
++            // Windows machine). The include graph ("alpha_correction.hlsl") is
++            // resolved relative to this file by D3D_COMPILE_STANDARD_FILE_INCLUDE.
++            let exe_dir = std::env::current_exe()
++                .and_then(|exe| {
++                    exe.parent().map(std::path::Path::to_path_buf).ok_or_else(|| {
++                        std::io::Error::new(
++                            std::io::ErrorKind::NotFound,
++                            "current executable has no parent directory",
++                        )
++                    })
++                })?;
++            let shader_path = exe_dir
++                .join("runtime-shaders")
++                .join(shader_name)
+                 .canonicalize()?;
+ 
+             let entry_point = PCSTR::from_raw(entry.as_ptr());
