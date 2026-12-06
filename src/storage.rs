@@ -9,6 +9,7 @@ use rusqlite::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::purchase_date;
 use crate::purchase_document::{
     self, AttributionSnapshot, CalculationSnapshot, CaptureError, ChangeScope, CompletenessIssue,
     DocumentChange, IdentityResolution, LoadedPurchaseDocument, PartyDisplay, PurchaseAttribution,
@@ -66,6 +67,24 @@ const SEQUENCE_COUNTER_NAME: &str = "purchase_operation";
 pub const PENDING_OPERATION_SCHEMA: &str = "purchase_document.v2";
 /// Bounded result count for typed-document search.
 pub const MAX_SEARCH_LIMIT: usize = 100;
+
+/// SQL expression that turns the stored day-first (`dd/mm/yyyy`) or legacy ISO
+/// bill-date text into a sortable `yyyymmdd` key. Blank or unrecognised text
+/// yields `NULL`, so it is excluded only when an explicit range is requested.
+const BILL_DATE_KEY_SQL: &str = "
+    CASE
+        WHEN d.bill_date GLOB '[0-9][0-9]/[0-9][0-9]/[0-9][0-9][0-9][0-9]'
+            THEN substr(d.bill_date, 7, 4) || substr(d.bill_date, 4, 2) || substr(d.bill_date, 1, 2)
+        WHEN d.bill_date GLOB '[0-9][0-9].[0-9][0-9].[0-9][0-9][0-9][0-9]'
+            THEN substr(d.bill_date, 7, 4) || substr(d.bill_date, 4, 2) || substr(d.bill_date, 1, 2)
+        WHEN d.bill_date GLOB '[0-9][0-9]-[0-9][0-9]-[0-9][0-9][0-9][0-9]'
+            THEN substr(d.bill_date, 7, 4) || substr(d.bill_date, 4, 2) || substr(d.bill_date, 1, 2)
+        WHEN d.bill_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+            THEN substr(d.bill_date, 1, 4) || substr(d.bill_date, 6, 2) || substr(d.bill_date, 9, 2)
+        ELSE NULL
+    END
+";
+
 const BUSY_TIMEOUT_MS: i64 = 3000;
 
 /// Exact table set owned by schema version 1, sorted.
@@ -1241,30 +1260,55 @@ impl LocalStore {
         invoice_fragment: &str,
         limit: usize,
     ) -> Result<Vec<PurchaseSearchResult>, StorageError> {
+        self.search_purchase_documents_in_range(invoice_fragment, None, None, 0, limit)
+    }
+
+    /// Paged typed-document search with an optional inclusive bill-date range.
+    ///
+    /// `from_date`/`to_date` are day-first `dd/mm/yyyy` text (or `None` for an
+    /// open end). Ordering is newest-updated first. `offset` skips already-loaded
+    /// rows so the UI can append another page.
+    pub fn search_purchase_documents_in_range(
+        &self,
+        invoice_fragment: &str,
+        from_date: Option<&str>,
+        to_date: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<PurchaseSearchResult>, StorageError> {
         let pattern = format!("%{}%", escape_like(invoice_fragment.trim()));
-        let limit = limit.min(MAX_SEARCH_LIMIT) as i64;
-        let mut statement = self.connection.prepare(
+        let limit = limit.clamp(1, MAX_SEARCH_LIMIT) as i64;
+        let offset = offset as i64;
+        let from_key = from_date.and_then(bill_date_key);
+        let to_key = to_date.and_then(bill_date_key);
+        let sql = format!(
             "SELECT d.id, d.supplier_invoice_number,
                     COALESCE(p.name, NULLIF(d.supplier_name_text, '')),
-                    d.bill_date, d.current_revision, d.saved_payable, d.current_completed_revision
+                    d.bill_date, d.current_revision, d.saved_payable,
+                    d.current_completed_revision, d.payment_mode
              FROM purchase_documents AS d
              LEFT JOIN parties AS p ON p.id = d.supplier_party_id
-             WHERE d.supplier_invoice_number COLLATE NOCASE LIKE ?1 ESCAPE '\\'
-                 OR COALESCE(p.name, d.supplier_name_text, '') COLLATE NOCASE LIKE ?1 ESCAPE '\\'
+             WHERE (d.supplier_invoice_number COLLATE NOCASE LIKE ?1 ESCAPE '\\'
+                 OR COALESCE(p.name, d.supplier_name_text, '') COLLATE NOCASE LIKE ?1 ESCAPE '\\')
+               AND (?2 IS NULL OR {BILL_DATE_KEY_SQL} >= ?2)
+               AND (?3 IS NULL OR {BILL_DATE_KEY_SQL} <= ?3)
              ORDER BY d.updated_at_ms DESC, d.id
-             LIMIT ?2",
-        )?;
-        let rows = statement.query_map(params![pattern, limit], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, Option<i64>>(6)?,
-            ))
-        })?;
+             LIMIT ?4 OFFSET ?5"
+        );
+        let mut statement = self.connection.prepare(&sql)?;
+        let rows =
+            statement.query_map(params![pattern, from_key, to_key, limit, offset], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
+                    row.get::<_, String>(7)?,
+                ))
+            })?;
 
         let mut results = Vec::new();
         for row in rows {
@@ -1276,6 +1320,7 @@ impl LocalStore {
                 revision,
                 saved_payable,
                 completed_revision,
+                payment_mode,
             ) = row?;
             let document_id = Uuid::parse_str(&id).map_err(|error| {
                 rusqlite::Error::FromSqlConversionFailure(
@@ -1298,12 +1343,25 @@ impl LocalStore {
                 supplier_invoice_number,
                 supplier_name,
                 bill_date,
+                payment_mode,
                 status: status.to_owned(),
                 revision,
                 saved_payable,
             });
         }
         Ok(results)
+    }
+
+    /// Today's date on the database host, in the same day-first text the bill
+    /// date field stores. Using SQLite keeps the value in local time without a
+    /// new date dependency in the application.
+    pub fn today_local_date(&self) -> Result<String, StorageError> {
+        let text: String = self.connection.query_row(
+            "SELECT strftime('%d/%m/%Y', 'now', 'localtime')",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(text)
     }
 
     /// Append-only history for one document, oldest revision first.
@@ -2259,6 +2317,14 @@ fn escape_like(fragment: &str) -> String {
         }
     }
     escaped
+}
+
+/// Sortable `yyyymmdd` key for a day-first date; `None` when the text is blank
+/// or not a real calendar date.
+fn bill_date_key(raw: &str) -> Option<String> {
+    purchase_date::parse_day_first(raw)
+        .ok()
+        .map(|date| format!("{:04}{:02}{:02}", date.year, date.month, date.day))
 }
 
 // ---------------------------------------------------------------------------

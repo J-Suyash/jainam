@@ -89,7 +89,7 @@ impl fmt::Display for PriceError {
 impl std::error::Error for PriceError {}
 
 pub fn line_amounts(input: &LineInput<'_>) -> Result<LineAmounts, PriceError> {
-    let rate = non_negative(input.vendor_rate, "Vendor rate", false)?;
+    let rate = non_negative(input.vendor_rate, "Purchase Rate", false)?;
     let quantity = non_negative(input.quantity, "Quantity", false)?;
     if quantity == Decimal::ZERO {
         return Err(error("Quantity", "must be greater than zero"));

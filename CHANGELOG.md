@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- **Fixed toggle reversion:** focused buttons now rely on GPUI's single
+  Enter/Space key-up activation, so clicking/keying "Hide contact" and other
+  toggles no longer flips twice. Both Enter and Space activate every button.
+- **Supplier save confirmation:** saving a supplier with **Save supplier now**
+  shows a self-dismissing confirmation toast as well as the persistent status.
+- **Field rename:** the item-rate label and its validation message now read
+  **Purchase Rate**.
+- **Paged bill search:** the search dropdown opens with today's bills, loads 50
+  rows at a time and appends the next 50 when the last 10 rows are reached.
+  From/To plus **Apply** sets a date range; **Today** and **All dates** reset it.
+  Rows are compact one-liners showing payment type, party name and invoice
+  number.
+
 ## 0.1.0-alpha.4
 
 - **GSTIN block letters:** the GSTIN field uppercases ASCII input while typing;

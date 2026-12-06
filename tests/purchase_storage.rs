@@ -704,6 +704,63 @@ fn local_sequence_orders_operations_independently_of_wall_clock() {
 }
 
 #[test]
+fn paged_search_filters_the_date_range_and_reports_payment_mode() {
+    use jainam_inventory::purchase_document::PaymentMode;
+
+    let mut store = LocalStore::in_memory().unwrap();
+    let cash_today = Uuid::new_v4();
+    let credit_today = Uuid::new_v4();
+    let yesterday = Uuid::new_v4();
+
+    let mut cash = fixture_capture(cash_today, "INV-TODAY-CASH", "100");
+    cash.bill_date = "2026-12-05".to_owned();
+    cash.payment_mode = PaymentMode::Cash;
+    store.save_purchase_capture(request(cash, 0)).unwrap();
+
+    let mut credit = fixture_capture(credit_today, "INV-TODAY-CREDIT", "100");
+    credit.bill_date = "05/12/2026".to_owned();
+    credit.payment_mode = PaymentMode::Credit;
+    store.save_purchase_capture(request(credit, 0)).unwrap();
+
+    let mut old = fixture_capture(yesterday, "INV-OLD", "100");
+    old.bill_date = "2026-12-04".to_owned();
+    store.save_purchase_capture(request(old, 0)).unwrap();
+
+    // One day, inclusive, both payment modes.
+    let today = store
+        .search_purchase_documents_in_range("", Some("05/12/2026"), Some("05/12/2026"), 0, 50)
+        .unwrap();
+    assert_eq!(today.len(), 2);
+    assert!(today.iter().any(|row| row.payment_mode == "cash"));
+    assert!(today.iter().any(|row| row.payment_mode == "credit"));
+
+    // Open-ended range still excludes the older bill.
+    let from_only = store
+        .search_purchase_documents_in_range("", Some("05/12/2026"), None, 0, 50)
+        .unwrap();
+    assert_eq!(from_only.len(), 2);
+    assert!(from_only.iter().all(|row| row.document_id != yesterday));
+
+    // No range returns every typed bill.
+    let all = store
+        .search_purchase_documents_in_range("", None, None, 0, 50)
+        .unwrap();
+    assert_eq!(all.len(), 3);
+
+    // Page one and page two are disjoint; the UI asks for one extra row to
+    // detect whether another page exists.
+    let first = store
+        .search_purchase_documents_in_range("", Some("05/12/2026"), Some("05/12/2026"), 0, 1)
+        .unwrap();
+    let second = store
+        .search_purchase_documents_in_range("", Some("05/12/2026"), Some("05/12/2026"), 1, 2)
+        .unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(second.len(), 1);
+    assert_ne!(first[0].document_id, second[0].document_id);
+}
+
+#[test]
 fn v2_search_is_literal_case_insensitive_and_never_mixes_v1_rows() {
     let mut store = LocalStore::in_memory().unwrap();
     let legacy_bill = store

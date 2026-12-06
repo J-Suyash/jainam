@@ -276,13 +276,19 @@ impl PurchaseEntryView {
                             .child(self.search.clone())
                             .children(
                                 (self.search.read(cx).handle().is_focused(window)
+                                    || self.search_from.read(cx).handle().is_focused(window)
+                                    || self.search_to.read(cx).handle().is_focused(window)
+                                    || self.search_apply_focus.is_focused(window)
+                                    || self.search_today_focus.is_focused(window)
+                                    || self.search_all_dates_focus.is_focused(window)
+                                    || self.search_load_more_focus.is_focused(window)
                                     || self
                                         .result_focuses
                                         .iter()
                                         .any(|handle| handle.is_focused(window)))
                                 .then(|| self.render_search_results(cx))
                                 .flatten()
-                                .map(|list| input_dropdown(list, "bill-search-popup")),
+                                .map(search_popup),
                             ),
                     )
                     .child(
@@ -595,7 +601,7 @@ impl PurchaseEntryView {
                     .items_end()
                     .gap_2()
                     .mt_2()
-                    .child(compact_field("Vendor rate ₹", self.line_form.rate.clone()).w(px(116.)))
+                    .child(compact_field("Purchase Rate ₹", self.line_form.rate.clone()).w(px(116.)))
                     .child(
                         div()
                             .flex()
@@ -928,7 +934,7 @@ impl PurchaseEntryView {
                 div()
                     .text_size(px(10.5))
                     .text_color(theme::ink_muted())
-                    .child("Enter vendor rate and quantity to preview unit cost and line total."),
+                    .child("Enter Purchase Rate and quantity to preview unit cost and line total."),
             ),
             PreviewAmounts::Invalid(error) => row
                 .child(derived_note("Unit after discount", "—"))
@@ -1796,6 +1802,28 @@ fn input_dropdown(content: Div, id: &'static str) -> gpui::Deferred {
                     .overflow_y_scroll()
                     .child(content),
             ),
+    )
+    .with_priority(100)
+}
+
+/// Saved-bill search popup. It is wider than the search field so the date range
+/// controls and one-line bill rows stay readable; the inner list owns scrolling
+/// and pagination, so this frame deliberately adds none.
+fn search_popup(content: Div) -> gpui::Deferred {
+    gpui::deferred(
+        div()
+            .absolute()
+            .top_full()
+            .right_0()
+            .w(px(600.))
+            .mt_1()
+            .bg(theme::panel())
+            .border_1()
+            .border_color(theme::border())
+            .rounded_md()
+            .shadow_lg()
+            .occlude()
+            .child(content),
     )
     .with_priority(100)
 }
