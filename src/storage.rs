@@ -416,6 +416,14 @@ impl LocalStore {
             .query_row("PRAGMA user_version", [], |row| row.get(0))?)
     }
 
+    /// SQLite's structural integrity check, used by headless diagnostics and
+    /// pre-update validation. Read-only; returns `"ok"` for a healthy file.
+    pub fn integrity_check(&self) -> Result<String, StorageError> {
+        Ok(self
+            .connection
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))?)
+    }
+
     pub fn create_party(
         &mut self,
         name: &str,
@@ -1965,6 +1973,11 @@ fn migrate(connection: &mut Connection) -> Result<(), StorageError> {
         stamped_version
     };
 
+    if version < SCHEMA_VERSION {
+        crate::logging::info(format!(
+            "schema migration {version} -> {SCHEMA_VERSION} (legacy tables are retained)"
+        ));
+    }
     if version < 1 {
         transaction.execute_batch(INITIAL_SCHEMA)?;
     }

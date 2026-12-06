@@ -1,3 +1,4 @@
+pub mod logging;
 pub mod money;
 pub mod pricing;
 pub mod printing;

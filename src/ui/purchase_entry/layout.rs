@@ -8,6 +8,7 @@
 //! table body, so it stays reachable at every horizontal scroll position.
 
 use super::*;
+use jainam_inventory::supplier_validation::{GstinProgress, gstin_progress};
 
 impl PurchaseEntryView {
     pub(super) fn render_workspace(&self, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -299,6 +300,22 @@ impl PurchaseEntryView {
                 .is_some();
         let catalog_available = self.local_store.is_some();
         let can_save_supplier = supplier_name_ready && catalog_available;
+        let gstin_text = self.supplier.gstin.read(cx).content().to_string();
+        let (gstin_note, gstin_color) = match gstin_progress(&gstin_text) {
+            GstinProgress::Empty => (
+                "Optional · example 27ABCDE1234F1Z5".to_string(),
+                theme::ink_muted(),
+            ),
+            GstinProgress::Incomplete { length } => {
+                (format!("{length}/15 characters"), theme::ink_muted())
+            }
+            GstinProgress::Invalid => (
+                "Invalid pattern: 2 digits, 5 letters, 4 digits, letter, entity, Z, check digit"
+                    .to_string(),
+                theme::danger(),
+            ),
+            GstinProgress::Valid => ("Valid GSTIN format".to_string(), theme::accent()),
+        };
         panel()
             .child(
                 div()
@@ -378,7 +395,19 @@ impl PurchaseEntryView {
                     .pt_2()
                     .child(compact_field("Phone · optional", self.supplier.contact.clone()).w(px(160.)))
                     .child(
-                        compact_field("GSTIN · optional", self.supplier.gstin.clone()).w(px(185.)),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .w(px(230.))
+                            .child(label("GSTIN · optional"))
+                            .child(self.supplier.gstin.clone())
+                            .child(
+                                div()
+                                    .text_size(px(9.0))
+                                    .text_color(gstin_color)
+                                    .child(gstin_note),
+                            ),
                     )
                     .child(
                         compact_field("Email · optional", self.supplier.email.clone()).w(px(240.)),

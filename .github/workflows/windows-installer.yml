@@ -1,0 +1,223 @@
+name: Windows installer (manual)
+
+# Manual only. This workflow never runs on push or pull request.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version label without the leading v (example 0.1.0-alpha.4)
+        required: true
+        default: 0.1.0-alpha.4
+      publish_release:
+        description: Create/update the GitHub prerelease and attach assets
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-installer
+
+      - name: Verify requested version matches Cargo.toml
+        shell: pwsh
+        run: |
+          $meta = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          $cargoVersion = ($meta.packages | Where-Object { $_.name -eq "jainam-inventory" }).version
+          if ($cargoVersion -ne "${{ inputs.version }}") {
+            throw "Requested version '${{ inputs.version }}' does not match Cargo.toml version '$cargoVersion'. Bump Cargo.toml first."
+          }
+
+      - name: Test
+        shell: pwsh
+        run: cargo test --all-targets --features desktop
+
+      - name: Build release executable
+        shell: pwsh
+        run: cargo build --release --features desktop --bin jainam-inventory
+
+      - name: Headless database creation and migration check
+        shell: pwsh
+        run: |
+          $db = Join-Path $env:RUNNER_TEMP "dbcheck\inventory.sqlite3"
+          & "target\release\jainam-inventory.exe" --db-check --db-path $db
+          if ($LASTEXITCODE -ne 0) { throw "Headless database check failed" }
+
+      - name: Stage application files
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP "jainam-stage"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item "target\release\jainam-inventory.exe" $stage
+          Copy-Item "scripts\windows\ATTRIBUTION.txt" $stage
+          $readme = @'
+          Jainam Book House — offline purchase-entry application
+
+          Start it from the Start menu or Desktop shortcut, or run
+          jainam-inventory.exe from this folder.
+
+          Your business data is stored separately in:
+            %LOCALAPPDATA%\JainamBookHouse\inventory.sqlite3
+          and is kept when the application is uninstalled. Automated drafts use
+          a sibling purchase-ui-drafts.sqlite3 file. Set JAINAM_DB_PATH to use a
+          different existing inventory file.
+
+          Diagnostics are written to:
+            %LOCALAPPDATA%\JainamBookHouse\logs\
+          Send the newest log file if the application fails to start. Headless
+          checks: jainam-inventory.exe --version
+                          jainam-inventory.exe --db-check
+
+          Complete bill saves local stock, supplier payable/payments, recoverable
+          input GST and item defaults atomically. Full accounting, authentication,
+          remote sync, label printing and undo remain deferred. This prerelease is
+          not code-signed, so Windows may show an unknown-publisher warning.
+          '@
+          Set-Content -Path (Join-Path $stage "README-FIRST.txt") -Value $readme -Encoding UTF8
+          "STAGE=$stage" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build NSIS installer
+        shell: pwsh
+        run: |
+          $version = "${{ inputs.version }}"
+          $base = $version.Split('-')[0]
+          $build = 0
+          if ($version -match '-alpha\.(\d+)$') { $build = [int]$Matches[1] }
+          $numeric = "$base.$build"
+
+          $makensis = Join-Path ${env:ProgramFiles(x86)} "NSIS\makensis.exe"
+          if (-not (Test-Path $makensis)) {
+            choco install nsis -y --no-progress
+            $makensis = Join-Path ${env:ProgramFiles(x86)} "NSIS\makensis.exe"
+          }
+          if (-not (Test-Path $makensis)) { throw "NSIS makensis.exe was not found" }
+
+          $installer = Join-Path $env:RUNNER_TEMP "jainam-book-house-setup-$version.exe"
+          & $makensis "/DAPP_VERSION=$version" "/DAPP_VERSION_NUM=$numeric" "/DSTAGE=$env:STAGE" "/DOUTFILE=$installer" "scripts\windows\installer.nsi"
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $installer)) { throw "Installer build failed" }
+          "INSTALLER=$installer" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "APP_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Smoke-test install, shortcuts, uninstall and data retention
+        shell: pwsh
+        run: |
+          $install = "C:\jainam-installer-smoke"
+          if (Test-Path $install) { Remove-Item -Recurse -Force $install }
+          Start-Process -Wait -FilePath $env:INSTALLER -ArgumentList "/S", "/D=$install"
+          Start-Sleep -Seconds 2
+
+          foreach ($file in @("jainam-inventory.exe", "Uninstall.exe", "README-FIRST.txt")) {
+            if (-not (Test-Path (Join-Path $install $file))) { throw "Installed file missing: $file" }
+          }
+
+          $desktopLink = Join-Path ([Environment]::GetFolderPath("Desktop")) "Jainam Book House.lnk"
+          $startDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Jainam Book House"
+          if (-not (Test-Path $desktopLink)) { throw "Desktop shortcut missing" }
+          if (-not (Test-Path (Join-Path $startDir "Jainam Book House.lnk"))) { throw "Start menu shortcut missing" }
+
+          $dataDir = Join-Path $env:LOCALAPPDATA "JainamBookHouse"
+          New-Item -ItemType Directory -Force $dataDir | Out-Null
+          $sentinel = Join-Path $dataDir "retention-sentinel.txt"
+          Set-Content -Path $sentinel -Value "keep local data" -Encoding UTF8
+
+          Start-Process -Wait -FilePath (Join-Path $install "Uninstall.exe") -ArgumentList "/S"
+          for ($i = 0; $i -lt 40 -and (Test-Path (Join-Path $install "jainam-inventory.exe")); $i++) {
+            Start-Sleep -Milliseconds 500
+          }
+          if (Test-Path (Join-Path $install "jainam-inventory.exe")) { throw "Uninstall did not remove the executable" }
+          if (-not (Test-Path $sentinel)) { throw "Uninstall removed the business data directory" }
+          Remove-Item $sentinel -Force
+
+          Write-Host "Installer smoke test passed."
+
+      - name: Package portable ZIP and checksums
+        shell: pwsh
+        run: |
+          $version = $env:APP_VERSION
+          $out = "dist\windows"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $portable = Join-Path $env:RUNNER_TEMP "portable"
+          New-Item -ItemType Directory -Force $portable | Out-Null
+          Copy-Item "target\release\jainam-inventory.exe" $portable
+          Copy-Item (Join-Path $env:STAGE "README-FIRST.txt") $portable
+          Copy-Item "scripts\windows\ATTRIBUTION.txt" $portable
+
+          Compress-Archive -Path (Join-Path $portable "*") -DestinationPath "$out\jainam-book-house-portable-$version.zip" -Force
+          Copy-Item $env:INSTALLER "$out\jainam-book-house-setup-$version.exe"
+          Copy-Item "target\release\jainam-inventory.exe" "$out\jainam-inventory-$version.exe"
+
+          Get-ChildItem $out -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          } | Set-Content "$out\SHA256SUMS.txt" -Encoding ASCII
+
+          $assets = Get-ChildItem $out -File | Where-Object { $_.Name -notin @("SHA256SUMS.txt", "latest.json", "RELEASE-NOTES.md") } | ForEach-Object {
+            [ordered]@{
+              name = $_.Name
+              size = $_.Length
+              sha256 = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            }
+          }
+          [ordered]@{
+            version = $version
+            tag = "v$version"
+            schema_version = 4
+            published_at = (Get-Date).ToUniversalTime().ToString("o")
+            assets = $assets
+          } | ConvertTo-Json -Depth 6 | Set-Content "$out\latest.json" -Encoding UTF8
+
+          @"
+          Jainam Book House $version — Windows alpha
+
+          Installer: run jainam-book-house-setup-$version.exe. It offers an install
+          location, Desktop and Start-menu shortcuts, and an uninstaller. Business
+          data stays in %LOCALAPPDATA%\JainamBookHouse and survives uninstall.
+
+          Portable: jainam-book-house-portable-$version.zip (no installation needed).
+          Standalone executable: jainam-inventory-$version.exe.
+
+          This is a native Windows build, so GPU shaders are embedded and no
+          runtime-shaders folder is required. It includes the legacy-database
+          migration fix and optional GSTIN/phone/email validation.
+
+          Limitations: prerelease, not code-signed, and not manually GUI-tested on
+          a physical Windows machine. Full accounting, authentication, remote sync,
+          label printing and undo remain deferred. Do not treat it as production
+          accounting software. Keep an independent backup of real data.
+          "@ | Set-Content "$out\RELEASE-NOTES.md" -Encoding UTF8
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: jainam-windows-${{ inputs.version }}
+          path: dist/windows/*
+          if-no-files-found: error
+
+      - name: Publish GitHub prerelease
+        if: ${{ inputs.publish_release }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "v$env:APP_VERSION"
+          gh release view $tag --json tagName 2>$null | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --prerelease --target "${{ github.sha }}" `
+              --title "Jainam Book House $env:APP_VERSION" `
+              --notes-file "dist\windows\RELEASE-NOTES.md"
+            if ($LASTEXITCODE -ne 0) { throw "Release creation failed" }
+          }
+          $files = Get-ChildItem "dist\windows" -File | ForEach-Object { $_.FullName }
+          gh release upload $tag $files --clobber
+          if ($LASTEXITCODE -ne 0) { throw "Release asset upload failed" }

@@ -16,6 +16,22 @@ cargo run --features desktop
 
 The local database and missing parent directories are created automatically in the platform's app-data directory. Set `JAINAM_DB_PATH` to reuse a particular existing file. An open failure shows the exact error/path with **Retry local database**; it never resets the file or silently switches to another database. Raw session autosave is a separate sibling SQLite file.
 
+## Diagnostics and headless mode
+
+- Logs: `<data directory>/logs/jainam-YYYY-MM-DD.log` (Windows:
+  `%LOCALAPPDATA%\JainamBookHouse\logs`). Set `JAINAM_LOG_DIR` to override.
+  Startup, database open/migration, schema and integrity results, completion
+  errors and panics are recorded. No bill contents, contacts or credentials are logged.
+- `jainam-inventory --version`
+- `jainam-inventory --db-check [--db-path PATH]` — creates/migrates and verifies a
+  database, prints schema and integrity, exits without opening a window.
+- `jainam-inventory --help`
+
+Windows builds/installers are produced by the manually triggered
+`.github/workflows/windows-release.yml` workflow, never by a push. The installer
+is per-user, offers an install-location page, creates Desktop and Start-menu
+shortcuts, keeps business data on uninstall, and is smoke-tested silently in CI.
+
 Run the storage, exact-money, and pricing tests without desktop system dependencies:
 
 ```sh

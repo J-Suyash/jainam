@@ -1,0 +1,188 @@
+# Jainam Book House — status, decisions and operating notes
+
+Updated: 2026-12-06 · app version `0.1.0-alpha.4`
+
+This file records the current plan and the answers already given by the owner so
+work does not drift. It contains no business data.
+
+## Current product boundary
+
+Working locally, offline, with a native GPUI desktop UI:
+
+- purchase entry, live exact pricing/GST, partial/split payments;
+- atomic **Complete bill** (stock, supplier payable/payment facts, recoverable
+  input GST, item defaults, immutable revisions);
+- audited completion edits that apply only differences from the last completed
+  revision;
+- named drafts, reopen, invoice **or supplier** search (no recent-drafts panel);
+- optional GSTIN/mobile/email validation;
+- GSTIN is forced to capitals while typing and validated live by position;
+- flexible day-first dates (two- or four-digit years; `26` → 2026);
+- Ctrl+Backspace word deletion;
+- field-aligned supplier/item/search popups;
+- automatic supplier creation on completion (no name-based merging);
+- automatic local database creation and in-place migration of known legacy
+  layouts, including the obsolete barcode-reservation tables;
+- dated diagnostic logs and headless `--db-check`.
+
+Not implemented: full general-ledger/double-entry accounting, authentication,
+remote sync/conflict review, label printing, undo, updater, code signing.
+These are deliberately deferred, not forgotten.
+
+## Owner decisions recorded
+
+- Installer: **per-user**, no admin/UAC; default program directory
+  `%LOCALAPPDATA%\Programs\Jainam Book House`; the installer offers a directory
+  page.
+- Data: default `%LOCALAPPDATA%\JainamBookHouse`; `JAINAM_DB_PATH` may override.
+  Uninstall keeps data. This separation is required for safe updates.
+- Database migration must preserve data; never reset or silently replace a file.
+  Backups are mandatory before production updates; alpha currently carries no
+  production data.
+- Code signing: deferred. **Reminder: revisit before distributing outside the
+  shop.** Unsigned installers trigger SmartScreen/antivirus warnings.
+- Repository may be made public when needed for Actions/update feed. It is
+  currently private. Only source, schema/migrations and synthetic tests are
+  published—never shop databases, drafts, catalogs, exports, screenshots,
+  credentials or local config.
+- Windows builds happen **only on explicit request**, via a manual workflow—
+  never on every push.
+- Owner will perform visual/GPU/scanner testing; the agent must not automate GUI
+  input or launch the owner's data.
+- Logging must be sufficient for the owner to send failure logs.
+
+## Required resources
+
+### Local Windows VM (optional, recommended for manual testing)
+
+QEMU/KVM is viable; Docker is **not** a substitute for a Windows GUI VM on Linux
+(Windows containers need a Windows kernel/Hyper-V host).
+
+Recommended host:
+
+- 8 physical cores (4 minimum), 32 GB RAM (16 GB minimum);
+- 100 GB free NVMe/SSD (70 GB minimum);
+- KVM/VT-x enabled; Linux with `qemu-full`, `virt-manager`, `swtpm`,
+  `edk2-ovmf`, `virtio-win`;
+- second GPU only if GPU passthrough is required (complex, optional).
+
+Windows guest:
+
+- Windows 11: 4 vCPU, 8 GB RAM, 64 GB qcow2, UEFI (OVMF), TPM 2.0 via swtpm,
+  virtio disk/net, SPICE display. Windows 10: 4 vCPU, 6–8 GB, 50 GB, no TPM.
+- A licensed ISO is required.
+- GPU: virtio-gpu/venus or software WARP may run GPUI, but performance/visual
+  fidelity in a VM is not representative. Do not benchmark or judge animation
+  smoothness there.
+- Install Visual Studio Build Tools + Windows SDK (~15 GB) plus Rust MSVC for
+  native Windows builds. Snapshot the clean VM before testing.
+
+Minimum practical alternative: use the manual GitHub `windows-latest` runner for
+reproducible native builds/installer smoke tests, and keep one physical Windows
+machine for real use.
+
+### GitHub
+
+- Actions enabled for the repository.
+- Private-repo Windows runner minutes (about 2× Linux cost) for each manual run.
+- `contents: write` permission is granted inside the workflow for releases.
+
+## Build/release path
+
+1. Version in `Cargo.toml` must equal the workflow input (the workflow enforces
+   this).
+2. Run **Actions → Windows installer (manual) → Run workflow**. It never runs on
+   push.
+3. It runs the full test suite, builds natively (shaders embedded), performs a
+   headless database create/migrate check, compiles the NSIS installer, silently
+   installs/uninstalls it, verifies shortcuts and data retention, and publishes
+   a prerelease when requested.
+4. Assets: installer `.exe`, portable ZIP, standalone `.exe`,
+   `SHA256SUMS.txt`, `latest.json`, release notes.
+
+Local fallback: cross-compile with `scripts/windows/build-patched-preview.sh`
+(temporary GPUI shader-path patch) and compile the installer under Wine with
+`scripts/windows/installer.nsi`. This is slower and less representative; prefer
+the Windows runner.
+
+## Logs and diagnostics
+
+- Logs: `%LOCALAPPDATA%\JainamBookHouse\logs\jainam-YYYY-MM-DD.log` on Windows;
+  `$XDG_DATA_HOME/jainam-book-house/logs/` (or `~/.local/share/...`) on Linux.
+- The UI's startup/build note shows the current log path.
+- Headless:
+  - `jainam-inventory.exe --version`
+  - `jainam-inventory.exe --db-check [--db-path PATH]`
+  - `--db-check` creates/migrates, prints schema and `PRAGMA integrity_check`,
+    and exits without opening a window.
+- Logs contain lifecycle events, paths, schema versions and error text—not bill
+  contents, contacts or credentials.
+- Newest 14 daily files are retained; panics include a backtrace.
+
+If the app fails, send the newest log plus the exact on-screen message.
+
+## GPUI position
+
+- The app uses official `gpui` **0.2.2** directly. It is the newest version
+  published on crates.io.
+- Newer GPUI is only in Zed's git tree; GPUI Kit/`gpui-pre` is a community
+  ecosystem built on a fork. Neither is a drop-in version bump.
+- Migrating would rewrite UI APIs and the custom text input. Not started; no
+  official newer release exists to target. Revisit as a separate, reviewed
+  migration with a visual regression plan.
+
+## Updater (next major phase)
+
+Constraints already agreed:
+
+- Replace/add code without touching business data.
+- Run database migrations safely; back up first; roll back on failure.
+- Keep working offline; check for updates only when connectivity exists.
+- Later, an in-app notifier/checker consumes the same release manifest.
+
+Design:
+
+1. Installer/updater uses a stable application ID and install directory.
+2. A small updater helper downloads the installer/exe and `latest.json`,
+   verifies SHA-256 (and later a signature), then closes the app.
+3. It replaces application files atomically (rename old → new), launches the new
+   version, and retains the previous executable for rollback.
+4. On launch, the app opens the database and applies forward-only migrations in
+   one transaction, after a SQLite backup to a timestamped file. Failure restores
+   the previous executable and leaves the database at its last good schema.
+5. Downgrades over a newer schema are refused; the app already does this.
+6. Keep N pre-update backups; never delete the last known-good backup.
+
+Open decision: the repository is private, so release assets cannot be downloaded
+anonymously. Either make the release feed public (owner permitted), host a
+signed manifest/package elsewhere, or authenticate updates. Embedding a GitHub
+token in the app is not acceptable.
+
+## Immediate checklist
+
+- [x] GSTIN caps + live format feedback.
+- [x] Persistent logs, panic capture, headless DB check/migration.
+- [x] Legacy database migration acceptance.
+- [x] Per-user NSIS installer with directory page, shortcuts, uninstaller.
+- [x] Manual-only Windows workflow.
+- [ ] Run workflow; verify installer/ZIP/exe assets and hashes.
+- [ ] Manual Windows GUI/scanner test by owner; collect logs if anything fails.
+- [ ] Rebuild Linux binaries with current fixes.
+- [ ] Updater helper + backup/migration/rollback.
+- [ ] In-app update notifier/checker.
+- [ ] Code-signing decision (REMINDER).
+- [ ] Optional local Windows VM setup.
+- [ ] Full accounting, authentication, sync, printing, undo (separate phases).
+
+## Known risks
+
+- No physical Windows runtime validation yet; CI verifies packaging/migrations
+  only.
+- Unsigned binaries; SmartScreen/antivirus friction.
+- Private release feed blocks anonymous in-app updates.
+- Updater file-locking/rollback complexity on Windows.
+- GPUI 0.2.2 is old and pinned; no official upgrade published.
+- Printer transport is parked and not integrated; do not claim printing.
+- Local completion is not full accounting; do not represent it as GL.
+- Old Alpha.1–.3 Windows assets predate later fixes; use only current release
+  assets.

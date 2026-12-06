@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.1.0-alpha.4
+
+- **GSTIN block letters:** the GSTIN field uppercases ASCII input while typing;
+  restored values are normalized too.
+- **Live GSTIN validation:** position-aware feedback while typing
+  (progress count, immediate wrong-character error, valid/invalid at 15 chars).
+- **Diagnostics:** dated log files beside the database, panic capture with
+  backtrace, log-path visibility and automatic old-log pruning.
+- **Headless modes:** `--version` and `--db-check` create/migrate a database,
+  print schema/integrity and exit without opening a window.
+- **Windows installer:** per-user NSIS setup with install-location page,
+  Desktop/Start-menu shortcuts, uninstaller and data-retention protection.
+- **Manual Windows workflow:** `workflow_dispatch` only; tests, native build,
+  headless DB check, installer build, silent install/uninstall smoke test,
+  checksums, manifest and optional prerelease publishing. Never runs on push.
+- Windows build is native, so GPU shaders are embedded; no runtime shaders
+  folder is required in the installed build.
+- Version alignment: `Cargo.toml` is now `0.1.0-alpha.4`; the workflow refuses a
+  release label that does not match.
+- Includes the legacy-database migration fix from alpha.3 and all alpha.2
+  validation/date/dropdown/supplier changes.
+
+Validation: 244 isolated tests pass; Linux debug/release builds pass; the NSIS
+script compiles under NSIS 3.11; headless create/migrate check passes on Linux.
+The Windows runner and physical Windows GUI test remain pending.
+
 ## 0.1.0-alpha.3
 
 Fixes the local database rejection reported on Linux:

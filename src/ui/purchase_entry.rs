@@ -956,7 +956,11 @@ impl PurchaseEntryView {
             bill_date: text_input(cx, "dd/mm/yyyy"),
             supplier_name: text_input(cx, "Supplier / party name"),
             contact: text_input(cx, "Phone"),
-            gstin: text_input(cx, "Optional GSTIN"),
+            gstin: {
+                let gstin = text_input(cx, "GSTIN · 15 characters");
+                gstin.update(cx, |input, cx| input.set_uppercase(true, cx));
+                gstin
+            },
             email: text_input(cx, "Optional email"),
             address: text_input(cx, "Supplier address"),
         };

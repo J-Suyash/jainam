@@ -66,6 +66,9 @@ pub struct TextInput {
     /// numeric default. Cleared by the first edit; never inferred from the text
     /// on focus, so a deliberately typed `0` is preserved.
     numeric_pristine: bool,
+    /// Force ASCII letters to capitals as they are typed (used for GSTIN).
+    /// ASCII case changes preserve byte/UTF-16 offsets, so selection is stable.
+    uppercase: bool,
 }
 
 impl TextInput {
@@ -83,6 +86,7 @@ impl TextInput {
             scroll_x: px(0.0),
             numeric: false,
             numeric_pristine: false,
+            uppercase: false,
         }
     }
 
@@ -112,8 +116,23 @@ impl TextInput {
         cx.notify();
     }
 
+    /// Force ASCII text to capitals on every edit and for restored content.
+    /// GSTIN uses this so the field always reads in block letters. Non-ASCII
+    /// characters are left untouched; ASCII case changing keeps offsets stable.
+    pub fn set_uppercase(&mut self, uppercase: bool, cx: &mut Context<Self>) {
+        self.uppercase = uppercase;
+        if uppercase {
+            let converted = self.content.to_ascii_uppercase();
+            if converted != self.content.as_ref() {
+                self.content = converted.into();
+            }
+        }
+        cx.notify();
+    }
+
     pub fn set_content(&mut self, content: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.content = content.into();
+        let content: SharedString = content.into();
+        self.content = apply_case(&content, self.uppercase).into();
         let end = self.content.len();
         self.selected_range = end..end;
         self.selection_reversed = false;
@@ -497,6 +516,16 @@ where
     content_len
 }
 
+/// Apply the field's opt-in block-letter mode. Only ASCII is folded; UTF-8
+/// lengths (and therefore caret/selection offsets) stay unchanged.
+fn apply_case(text: &str, uppercase: bool) -> String {
+    if uppercase {
+        text.to_ascii_uppercase()
+    } else {
+        text.to_owned()
+    }
+}
+
 /// The input is single-line. Newlines/tabs from paste or IME are folded to
 /// spaces; a replacement containing only those control characters is ignored so
 /// Enter can be used for focus movement without inserting a newline.
@@ -567,6 +596,7 @@ impl EntityInputHandler for TextInput {
         let Some(new_text) = single_line_replacement(new_text) else {
             return;
         };
+        let new_text = apply_case(&new_text, self.uppercase);
         let range = range_utf16
             .as_ref()
             .map(|range_utf16| self.range_from_utf16(range_utf16))
@@ -600,6 +630,7 @@ impl EntityInputHandler for TextInput {
         let Some(new_text) = single_line_replacement(new_text) else {
             return;
         };
+        let new_text = apply_case(&new_text, self.uppercase);
         let range = range_utf16
             .as_ref()
             .map(|range_utf16| self.range_from_utf16(range_utf16))
@@ -958,6 +989,17 @@ fn input_key_bindings() -> [KeyBinding; 13] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gstin_uppercase_mode_preserves_offsets_and_unicode() {
+        assert_eq!(apply_case("ab12z", true), "AB12Z");
+        assert_eq!(apply_case("ab12z", false), "ab12z");
+        // Non-ASCII is deliberately untouched.
+        assert_eq!(apply_case("क a", true), "क A");
+        for text in ["27abcde1234f1z5", "क", "a-1"] {
+            assert_eq!(apply_case(text, true).len(), text.len());
+        }
+    }
 
     #[test]
     fn ctrl_backspace_is_registered_for_text_inputs() {

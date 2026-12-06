@@ -4,6 +4,51 @@
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GstinProgress {
+    Empty,
+    /// Correct characters so far, but fewer than 15.
+    Incomplete {
+        length: usize,
+    },
+    Invalid,
+    Valid,
+}
+
+/// Live, position-aware GSTIN feedback. It reports the first structurally wrong
+/// character immediately, shows progress while the code is incomplete, and only
+/// accepts the full requested pattern. It does not verify registration or the
+/// official checksum.
+pub fn gstin_progress(value: &str) -> GstinProgress {
+    let value = value.trim();
+    if value.is_empty() {
+        return GstinProgress::Empty;
+    }
+    for (index, byte) in value.bytes().enumerate() {
+        if !gstin_byte_ok(index, byte) {
+            return GstinProgress::Invalid;
+        }
+    }
+    match value.len() {
+        0 => GstinProgress::Empty,
+        15 => GstinProgress::Valid,
+        length => GstinProgress::Incomplete { length },
+    }
+}
+
+fn gstin_byte_ok(index: usize, byte: u8) -> bool {
+    match index {
+        0 | 1 => byte.is_ascii_digit(),
+        2..=6 => byte.is_ascii_uppercase(),
+        7..=10 => byte.is_ascii_digit(),
+        11 => byte.is_ascii_uppercase(),
+        12 => matches!(byte, b'1'..=b'9' | b'A'..=b'Z'),
+        13 => byte == b'Z',
+        14 => byte.is_ascii_alphanumeric(),
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContactField {
     Phone,
     Gstin,
@@ -72,15 +117,11 @@ fn optional(value: &str) -> Option<String> {
 }
 
 fn gstin_format(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    bytes.len() == 15
-        && bytes[..2].iter().all(u8::is_ascii_digit)
-        && bytes[2..7].iter().all(u8::is_ascii_uppercase)
-        && bytes[7..11].iter().all(u8::is_ascii_digit)
-        && bytes[11].is_ascii_uppercase()
-        && matches!(bytes[12],b'1'..=b'9'|b'A'..=b'Z')
-        && bytes[13] == b'Z'
-        && bytes[14].is_ascii_alphanumeric()
+    value.len() == 15
+        && value
+            .bytes()
+            .enumerate()
+            .all(|(index, byte)| gstin_byte_ok(index, byte))
 }
 
 fn email_format(value: &str) -> bool {
@@ -200,5 +241,27 @@ mod tests {
         ] {
             assert!(validate_contacts("", "", value).is_err(), "{value}");
         }
+    }
+
+    #[test]
+    fn gstin_progress_is_position_aware_while_typing() {
+        assert_eq!(gstin_progress(""), GstinProgress::Empty);
+        assert_eq!(gstin_progress("   "), GstinProgress::Empty);
+        assert_eq!(
+            gstin_progress("27"),
+            GstinProgress::Incomplete { length: 2 }
+        );
+        // Wrong character for the position is reported immediately.
+        assert_eq!(gstin_progress("2A"), GstinProgress::Invalid);
+        assert_eq!(
+            gstin_progress("27ABCDE1234"),
+            GstinProgress::Incomplete { length: 11 }
+        );
+        // Entity code cannot be zero; Z is required at position 14.
+        assert_eq!(gstin_progress("27ABCDE1234F0Z5"), GstinProgress::Invalid);
+        assert_eq!(gstin_progress("27ABCDE1234F1X5"), GstinProgress::Invalid);
+        assert_eq!(gstin_progress("27ABCDE1234F1Z5"), GstinProgress::Valid);
+        assert_eq!(gstin_progress(" 27abcde1234f1z5 "), GstinProgress::Invalid);
+        assert_eq!(gstin_progress("27ABCDE1234F1Z55"), GstinProgress::Invalid);
     }
 }
