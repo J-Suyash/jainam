@@ -187,9 +187,22 @@ Source fixes for the owner-reported UI issues:
 - saved-bill search loads today's bills 50 at a time, supports a From/To range,
   appends the next 50 near the end, and uses compact payment/party/invoice rows.
 
-Linux release was built and headless-checked locally before upload. The Windows
-workflow is run manually with `publish_release` enabled; its run id and verified
-assets will be recorded after it completes.
+Manual Windows workflow run `47636360925` passed tests, native build, headless DB
+create/migrate, NSIS installer build, silent install/uninstall smoke test,
+packaging and release upload. Linux was built, `--db-check`-verified and uploaded
+locally.
+
+Verified assets:
+
+- `jainam-book-house-setup-0.1.0-alpha.5.exe` (installer)
+- `jainam-book-house-portable-0.1.0-alpha.5.zip`
+- `jainam-inventory-0.1.0-alpha.5.exe`
+- `jainam-linux-v0.1.0-alpha.5.tar.gz` (SHA-256 `abeb56679aef724cb6dd3af775a84246e6e6d65660913d796cd831945b918fa8`)
+- `latest.json`, `SHA256SUMS.txt`, `RELEASE-NOTES.md`
+
+The Windows executable imports `VCRUNTIME140.dll`; machines without the Visual
+C++ 2015–2022 x64 redistributable must install it. The native build is
+console-subsystem and is not code-signed, so SmartScreen may warn.
 
 ## Previous release (v0.1.0-alpha.4)
 
