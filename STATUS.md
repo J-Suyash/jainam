@@ -165,14 +165,37 @@ token in the app is not acceptable.
 - [x] Legacy database migration acceptance.
 - [x] Per-user NSIS installer with directory page, shortcuts, uninstaller.
 - [x] Manual-only Windows workflow.
-- [ ] Run workflow; verify installer/ZIP/exe assets and hashes.
+- [x] Run workflow; installer/ZIP/exe verified by CI smoke test.
+- [x] Rebuild Linux binaries with current fixes.
 - [ ] Manual Windows GUI/scanner test by owner; collect logs if anything fails.
-- [ ] Rebuild Linux binaries with current fixes.
+- [ ] Resolve the extra Linux release asset described below.
 - [ ] Updater helper + backup/migration/rollback.
 - [ ] In-app update notifier/checker.
 - [ ] Code-signing decision (REMINDER).
 - [ ] Optional local Windows VM setup.
 - [ ] Full accounting, authentication, sync, printing, undo (separate phases).
+
+## Current release (v0.1.0-alpha.4)
+
+Manual Windows workflow run `47618020093` completed successfully: tests, native
+build, headless DB create/migrate, NSIS build, silent install/uninstall smoke
+test (shortcuts + retained data), packaging and release upload.
+
+Verified assets:
+
+- `jainam-book-house-setup-0.1.0-alpha.4.exe` (installer)
+- `jainam-book-house-portable-0.1.0-alpha.4.zip`
+- `jainam-inventory-0.1.0-alpha.4.exe`
+- `jainam-linux-v0.1.0-alpha.4.tar.gz` (built and headless-checked locally)
+- `latest.json`, `SHA256SUMS.txt`, release notes
+
+An additional asset, `jainam-linux-0.1.0-alpha.4-x86_64.tar.gz`, appeared from a
+separate session/run. Its embedded binary has the same SHA-256 as the local
+release binary, but its README claims a `JAINAM_LOG_DIR` override that this build
+does **not** implement. Do not rely on that asset until the owner decides whether
+to remove or replace it. A workflow run `47618688061` was also cancelled by that
+other session; it produced no build.
+
 
 ## Known risks
 
