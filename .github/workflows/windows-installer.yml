@@ -16,6 +16,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: windows-installer-${{ inputs.version }}
+  cancel-in-progress: false
+
 jobs:
   windows:
     runs-on: windows-latest
