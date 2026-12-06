@@ -119,7 +119,7 @@ fn scalar_i64(connection: &Connection, sql: &str) -> i64 {
 fn fresh_file_database_is_version_three_with_typed_tables() {
     let database = TempDb::new();
     let store = LocalStore::open(database.path()).expect("fresh database should initialize");
-    assert_eq!(store.schema_version().unwrap(), 4);
+    assert_eq!(store.schema_version().unwrap(), 5);
 
     let raw = database.raw();
     let tables: i64 = raw
@@ -211,7 +211,7 @@ fn version_one_database_upgrades_and_preserves_legacy_rows_without_auto_posting(
     }
 
     let store = LocalStore::open(database.path()).expect("v1 database should migrate");
-    assert_eq!(store.schema_version().unwrap(), 4);
+    assert_eq!(store.schema_version().unwrap(), 5);
 
     let raw = database.raw();
     assert_eq!(
@@ -249,18 +249,18 @@ fn newer_and_foreign_databases_are_rejected_without_mutation() {
     let newer = TempDb::new();
     {
         let raw = newer.raw();
-        raw.execute_batch("PRAGMA user_version = 5;").unwrap();
+        raw.execute_batch("PRAGMA user_version = 6;").unwrap();
     }
     match LocalStore::open(newer.path()).err() {
-        Some(StorageError::FutureSchema(5)) => {}
-        other => panic!("expected FutureSchema(5), got {other:?}"),
+        Some(StorageError::FutureSchema(6)) => {}
+        other => panic!("expected FutureSchema(6), got {other:?}"),
     }
     {
         let raw = newer.raw();
         assert_eq!(
             raw.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
                 .unwrap(),
-            5
+            6
         );
         assert_eq!(
             scalar_i64(
@@ -978,7 +978,7 @@ fn stamped_v3_with_obsolete_barcode_tables_migrates_without_reset_or_data_loss()
 
     let store = LocalStore::open(database.path())
         .expect("a stamped older layout with obsolete tables must migrate, not be rejected");
-    assert_eq!(store.schema_version().unwrap(), 4);
+    assert_eq!(store.schema_version().unwrap(), 5);
     let matches = store.search_purchase_parties("Kept Supplier", 10).unwrap();
     assert_eq!(matches.len(), 1);
     assert_eq!(matches[0].party_id, party_id);
@@ -987,7 +987,7 @@ fn stamped_v3_with_obsolete_barcode_tables_migrates_without_reset_or_data_loss()
     // Reopening must also accept the remaining obsolete tables, otherwise the
     // first successful migration would still lock the user out next launch.
     let store = LocalStore::open(database.path()).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 4);
+    assert_eq!(store.schema_version().unwrap(), 5);
     assert_eq!(
         store
             .search_purchase_parties("Kept Supplier", 10)

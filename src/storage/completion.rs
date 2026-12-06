@@ -140,13 +140,32 @@ impl LocalStore {
 
     pub fn complete_purchase_bill(
         &mut self,
-        mut request: CompletePurchaseBill,
+        request: CompletePurchaseBill,
     ) -> Result<CompletePurchaseReceipt, StorageError> {
-        let canonical = serde_json::to_string(&request)?;
-        let tx = self
+        let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let replay: Option<(String, String)> = tx.query_row(
+        let receipt = Self::complete_purchase_bill_in_tx(&transaction, request)?;
+        transaction.commit()?;
+        Ok(receipt)
+    }
+
+    /// Shared completion seam: the caller owns the encompassing transaction, so
+    /// sync apply can wrap catalog ensure + completion + seen marker atomically.
+    pub(super) fn complete_purchase_bill_in_tx(
+        transaction: &Transaction<'_>,
+        mut request: CompletePurchaseBill,
+    ) -> Result<CompletePurchaseReceipt, StorageError> {
+        // Deterministic auto-supplier identity. Derive before canonicalization
+        // so a retry with `party_id: None` maps to the same row, and so the
+        // canonical request (and queued pending operation) always carries the id.
+        let auto_supplier = request.capture.supplier.party_id.is_none();
+        if auto_supplier {
+            request.capture.supplier.party_id =
+                Some(super::deterministic_supplier_id(request.command_id));
+        }
+        let canonical = serde_json::to_string(&request)?;
+        let replay: Option<(String, String)> = transaction.query_row(
             "SELECT request_canonical, receipt_json FROM purchase_completion_commands WHERE command_id = ?1",
             [request.command_id.to_string()], |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional()?;
@@ -159,7 +178,7 @@ impl LocalStore {
                 })
             };
         }
-        if tx
+        if transaction
             .query_row(
                 "SELECT 1 FROM purchase_commands WHERE command_id = ?1",
                 [request.command_id.to_string()],
@@ -208,7 +227,7 @@ impl LocalStore {
                         .join("; "),
                 )
             })?;
-        let current: Option<(i64, Option<i64>)> = tx.query_row(
+        let current: Option<(i64, Option<i64>)> = transaction.query_row(
             "SELECT current_revision, current_completed_revision FROM purchase_documents WHERE id = ?1",
             [request.document_id.to_string()], |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional()?;
@@ -227,8 +246,23 @@ impl LocalStore {
                 current_completed_revision: actual_completed,
             });
         }
+        let mut supplier_created = false;
         if let Some(party) = request.capture.supplier.party_id {
-            ensure_party_exists(&tx, party)?;
+            if auto_supplier {
+                // The id was derived above; ensure it exists idempotently in the
+                // same transaction. `supplier_created` is true only when absent.
+                supplier_created = super::sync::ensure_supplier_with_id_in_tx(
+                    transaction,
+                    party,
+                    &request.capture.supplier,
+                    AuditActor {
+                        user_id: request.attribution.user_id,
+                        device_id: request.attribution.device_id,
+                    },
+                )?;
+            } else {
+                ensure_party_exists(transaction, party)?;
+            }
         }
         for line in &request.capture.lines {
             let item = line.item_id.ok_or_else(|| {
@@ -237,19 +271,23 @@ impl LocalStore {
                     line.seq
                 ))
             })?;
-            ensure_item_exists(&tx, item)?;
+            ensure_item_exists(transaction, item)?;
         }
         let warnings = duplicate_warnings(
-            &tx,
+            transaction,
             request.document_id,
             &request.capture.supplier_invoice_number,
         )?;
         if !warnings.is_empty() && !request.allow_duplicate_invoice {
             return Err(StorageError::DuplicateInvoiceConfirmationRequired { warnings });
         }
-        let old_state = completion_state(&tx, request.document_id)?;
+        let old_state = completion_state(transaction, request.document_id)?;
         let old_capture = if actual_completed > 0 {
-            Some(load_capture(&tx, request.document_id, actual_completed)?)
+            Some(load_capture(
+                transaction,
+                request.document_id,
+                actual_completed,
+            )?)
         } else {
             None
         };
@@ -274,7 +312,7 @@ impl LocalStore {
             }
             paid = add(paid, amount)?;
             payment.amount = text(amount);
-            let owner: Option<String> = tx
+            let owner: Option<String> = transaction
                 .query_row(
                     "SELECT document_id FROM purchase_payments WHERE payment_id = ?1",
                     [payment.payment_id.to_string()],
@@ -301,22 +339,15 @@ impl LocalStore {
         };
 
         let now = now_ms();
-        let supplier_created = request.capture.supplier.party_id.is_none();
-        let party = match request.capture.supplier.party_id {
-            Some(party) => party,
-            None => Self::create_party_in_tx(
-                &tx,
-                &request.capture.supplier,
-                AuditActor {
-                    user_id: request.attribution.user_id,
-                    device_id: request.attribution.device_id,
-                },
-                now,
-            )?,
-        };
+        // The id was derived before canonicalization, so it is always present.
+        let party = request
+            .capture
+            .supplier
+            .party_id
+            .expect("auto supplier id must be derived");
         request.capture.supplier.party_id = Some(party);
         let appended = Self::save_purchase_capture_in_tx(
-            &tx,
+            &transaction,
             SavePurchaseCapture {
                 command_id: request.command_id,
                 expected_revision: request.expected_revision,
@@ -327,15 +358,15 @@ impl LocalStore {
         let revision = appended.revision;
         let document = request.document_id.to_string();
         // Replace ONLY the just-appended audit group with last-completed-based changes.
-        tx.execute(
+        transaction.execute(
             "DELETE FROM purchase_document_changes WHERE document_id = ?1 AND revision = ?2",
             params![document, revision],
         )?;
         for change in purchase_document::document_changes(old_capture.as_ref(), &request.capture) {
-            insert_change(&tx, request.document_id, revision, &change)?;
+            insert_change(&transaction, request.document_id, revision, &change)?;
         }
         insert_change(
-            &tx,
+            &transaction,
             request.document_id,
             revision,
             &DocumentChange {
@@ -349,7 +380,7 @@ impl LocalStore {
         let old_payments = old_state.as_ref().map(|state| &state.payments);
         if old_payments != Some(&payments) {
             insert_change(
-                &tx,
+                &transaction,
                 request.document_id,
                 revision,
                 &DocumentChange {
@@ -376,10 +407,10 @@ impl LocalStore {
             if delta == Decimal::ZERO {
                 continue;
             }
-            let quantity = add(stock_quantity(&tx, item)?, delta)?;
-            tx.execute("INSERT INTO item_stock(item_id, quantity, updated_at_ms) VALUES (?1,?2,?3)
+            let quantity = add(stock_quantity(&transaction, item)?, delta)?;
+            transaction.execute("INSERT INTO item_stock(item_id, quantity, updated_at_ms) VALUES (?1,?2,?3)
                 ON CONFLICT(item_id) DO UPDATE SET quantity=excluded.quantity, updated_at_ms=excluded.updated_at_ms", params![item.to_string(), text(quantity), now])?;
-            tx.execute("INSERT INTO purchase_stock_movements(document_id,revision,item_id,quantity_delta) VALUES (?1,?2,?3,?4)", params![document,revision,item.to_string(),text(delta)])?;
+            transaction.execute("INSERT INTO purchase_stock_movements(document_id,revision,item_id,quantity_delta) VALUES (?1,?2,?3,?4)", params![document,revision,item.to_string(),text(delta)])?;
             if quantity < Decimal::ZERO {
                 notices.push(format!(
                     "Item {item} has negative stock {} after this correction",
@@ -408,11 +439,11 @@ impl LocalStore {
             .unwrap_or((Decimal::ZERO, Decimal::ZERO));
         supplier_deltas.insert(party, (add(prior.0, payable)?, add(prior.1, paid)?));
         for (supplier, (payable_delta, paid_delta)) in supplier_deltas {
-            tx.execute("INSERT INTO purchase_supplier_movements(document_id,revision,party_id,payable_delta,paid_delta) VALUES (?1,?2,?3,?4,?5)", params![document,revision,supplier.to_string(),text(payable_delta),text(paid_delta)])?;
+            transaction.execute("INSERT INTO purchase_supplier_movements(document_id,revision,party_id,payable_delta,paid_delta) VALUES (?1,?2,?3,?4,?5)", params![document,revision,supplier.to_string(),text(payable_delta),text(paid_delta)])?;
         }
-        tx.execute("UPDATE purchase_payments SET status='voided', updated_revision=?2 WHERE document_id=?1 AND status='active'", params![document,revision])?;
+        transaction.execute("UPDATE purchase_payments SET status='voided', updated_revision=?2 WHERE document_id=?1 AND status='active'", params![document,revision])?;
         for payment in &payments {
-            tx.execute("INSERT INTO purchase_payments(payment_id,document_id,method,amount,reference,status,created_revision,updated_revision)
+            transaction.execute("INSERT INTO purchase_payments(payment_id,document_id,method,amount,reference,status,created_revision,updated_revision)
                 VALUES (?1,?2,?3,?4,?5,'active',?6,?6) ON CONFLICT(payment_id) DO UPDATE SET
                 method=excluded.method,amount=excluded.amount,reference=excluded.reference,status='active',updated_revision=excluded.updated_revision",
                 params![payment.payment_id.to_string(),document,payment.method,payment.amount,payment.reference,revision])?;
@@ -431,7 +462,7 @@ impl LocalStore {
                 GstMode::SgstCgst => (half, subtract(gst, half)?, Decimal::ZERO),
                 GstMode::Igst => (Decimal::ZERO, Decimal::ZERO, gst),
             };
-            tx.execute("INSERT INTO purchase_gst_register(document_id,revision,line_id,item_id,taxable_total,cgst_total,sgst_total,igst_total,gst_total) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            transaction.execute("INSERT INTO purchase_gst_register(document_id,revision,line_id,item_id,taxable_total,cgst_total,sgst_total,igst_total,gst_total) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
                 params![document,revision,line.line_id.to_string(),line.item_id.unwrap().to_string(),frozen.taxable_total,text(cgst),text(sgst),text(igst),frozen.gst_total])?;
         }
         // Highest sequence containing a nonblank value wins independently per field.
@@ -455,7 +486,7 @@ impl LocalStore {
             if hsn.is_none() && mrp.is_none() && selling.is_none() {
                 continue;
             }
-            let before: (Option<String>, Option<String>, Option<String>) = tx.query_row(
+            let before: (Option<String>, Option<String>, Option<String>) = transaction.query_row(
                 "SELECT hsn_code,default_mrp,default_selling_price FROM items WHERE id=?1",
                 [item.to_string()],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -468,10 +499,10 @@ impl LocalStore {
             if before == after {
                 continue;
             }
-            tx.execute("UPDATE items SET hsn_code=?2,default_mrp=?3,default_selling_price=?4,revision=revision+1,updated_at_ms=?5,updated_by_user_id=?6 WHERE id=?1",
+            transaction.execute("UPDATE items SET hsn_code=?2,default_mrp=?3,default_selling_price=?4,revision=revision+1,updated_at_ms=?5,updated_by_user_id=?6 WHERE id=?1",
                 params![item.to_string(),after.0,after.1,after.2,now,request.attribution.user_id.map(|id| id.to_string())])?;
             insert_change(
-                &tx,
+                &transaction,
                 request.document_id,
                 revision,
                 &DocumentChange {
@@ -494,9 +525,9 @@ impl LocalStore {
             accounting_status: "pending".into(),
             payments: payments.clone(),
         };
-        tx.execute("INSERT INTO purchase_completions(document_id,revision,base_completed_revision,supplier_party_id,supplier_invoice_number,state_json,completed_at_ms) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        transaction.execute("INSERT INTO purchase_completions(document_id,revision,base_completed_revision,supplier_party_id,supplier_invoice_number,state_json,completed_at_ms) VALUES (?1,?2,?3,?4,?5,?6,?7)",
             params![document,revision,if actual_completed == 0 { None } else { Some(actual_completed) },party.to_string(),request.capture.supplier_invoice_number,serde_json::to_string(&state)?,now])?;
-        tx.execute(
+        transaction.execute(
             "UPDATE purchase_documents SET current_completed_revision=?2 WHERE id=?1",
             params![document, revision],
         )?;
@@ -522,10 +553,9 @@ impl LocalStore {
             supplier_created,
         };
         let receipt_json = serde_json::to_string(&receipt)?;
-        tx.execute("INSERT INTO purchase_completion_commands(command_id,document_id,request_canonical,receipt_json,created_at_ms) VALUES (?1,?2,?3,?4,?5)",params![request.command_id.to_string(),document,canonical,receipt_json,now])?;
-        tx.execute("UPDATE purchase_pending_operations SET operation_kind=?2,schema_marker='purchase_completion.v1',request_json=?3,result_json=?4 WHERE command_id=?1",
+        transaction.execute("INSERT INTO purchase_completion_commands(command_id,document_id,request_canonical,receipt_json,created_at_ms) VALUES (?1,?2,?3,?4,?5)",params![request.command_id.to_string(),document,canonical,receipt_json,now])?;
+        transaction.execute("UPDATE purchase_pending_operations SET operation_kind=?2,schema_marker='purchase_completion.v1',request_json=?3,result_json=?4 WHERE command_id=?1",
             params![request.command_id.to_string(),if actual_completed==0 {"complete"} else {"completed_edit"},canonical,receipt_json])?;
-        tx.commit()?;
         Ok(receipt)
     }
 }

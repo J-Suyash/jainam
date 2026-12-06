@@ -17,6 +17,10 @@ use crate::purchase_document::{
 };
 
 mod completion;
+mod sync;
+
+pub use sync::{PendingSyncOperation, SyncCatalogItem, SyncConflictRecord};
+pub use sync::{SUPPLIER_NAMESPACE, deterministic_supplier_id};
 
 // The generated-barcode number space and formatter live in the pure domain
 // module; storage re-exports them so existing callers keep one import path.
@@ -26,12 +30,14 @@ pub use crate::purchase_document::{BARCODE_NUMBER_MAX, BARCODE_NUMBER_MIN, gener
 /// `0001_initial.sql`; version 2 adds typed purchase documents; version 3 adds
 /// the explicit idempotent Add-item command with local sequential barcodes;
 /// version 4 adds local completion, stock/payment/supplier/GST facts and item
-/// defaults. The ordered migration runner preserves existing legacy rows.
-const SCHEMA_VERSION: i64 = 4;
+/// defaults; version 5 adds the offline sync seen/conflict/state tables. The
+/// ordered migration runner preserves existing legacy rows.
+const SCHEMA_VERSION: i64 = 5;
 const INITIAL_SCHEMA: &str = include_str!("../migrations/0001_initial.sql");
 const V2_SCHEMA: &str = include_str!("../migrations/0002_purchase_documents.sql");
 const V3_SCHEMA: &str = include_str!("../migrations/0003_purchase_item_commands.sql");
 const V4_SCHEMA: &str = include_str!("../migrations/0004_purchase_completion.sql");
+const V5_SCHEMA: &str = include_str!("../migrations/0005_sync.sql");
 
 const V4_TABLES: [&str; 24] = [
     "app_users",
@@ -60,9 +66,39 @@ const V4_TABLES: [&str; 24] = [
     "sync_outbox",
 ];
 
+/// Exact table set owned by schema version 5, sorted.
+const V5_TABLES: [&str; 27] = [
+    "app_users",
+    "audit_events",
+    "devices",
+    "item_groups",
+    "item_stock",
+    "items",
+    "parties",
+    "purchase_bills",
+    "purchase_commands",
+    "purchase_completion_commands",
+    "purchase_completions",
+    "purchase_document_changes",
+    "purchase_document_revisions",
+    "purchase_documents",
+    "purchase_gst_register",
+    "purchase_item_commands",
+    "purchase_lines",
+    "purchase_payments",
+    "purchase_pending_operations",
+    "purchase_sequence_counters",
+    "purchase_stock_movements",
+    "purchase_supplier_movements",
+    "stores",
+    "sync_conflicts",
+    "sync_outbox",
+    "sync_seen_ops",
+    "sync_state",
+];
+
 const SEQUENCE_COUNTER_NAME: &str = "purchase_operation";
-/// Marker stored on each serialized pending operation. This is a storage
-/// foundation only; no wire protocol is implemented in phase A.
+/// Marker stored on each serialized pending operation body.
 pub const PENDING_OPERATION_SCHEMA: &str = "purchase_document.v2";
 /// Bounded result count for typed-document search.
 pub const MAX_SEARCH_LIMIT: usize = 100;
@@ -163,6 +199,12 @@ pub enum StorageError {
         current_completed_revision: i64,
     },
     CompletionValidation(String),
+    /// A sync/catalog replication conflict. The message is a stable explanation
+    /// for the conflict log; the caller decides whether to retry or surface it.
+    SyncConflict(String),
+    /// The operation's base content differs from this replica even though the
+    /// revision number matches. This is the branch-divergence guard.
+    SyncDiverged(String),
 }
 
 impl fmt::Display for StorageError {
@@ -181,6 +223,12 @@ impl fmt::Display for StorageError {
                 "completed revision conflict: expected {expected_completed_revision}, current {current_completed_revision}; reopen and review"
             ),
             Self::CompletionValidation(message) => formatter.write_str(message),
+            Self::SyncConflict(message) => {
+                write!(formatter, "sync conflict: {message}")
+            }
+            Self::SyncDiverged(message) => {
+                write!(formatter, "sync branch diverged: {message}")
+            }
             Self::Sqlite(error) => write!(formatter, "database error: {error}"),
             Self::Json(error) => write!(formatter, "serialization error: {error}"),
             Self::FutureSchema(version) => write!(
@@ -380,7 +428,11 @@ impl LocalStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
         let path = path.as_ref();
         let file_backed = path != Path::new(":memory:");
-        Self::from_connection(Connection::open(path)?, file_backed)
+        let store = Self::from_connection(Connection::open(path)?, file_backed)?;
+        if file_backed {
+            restrict_inventory_permissions(path);
+        }
+        Ok(store)
     }
 
     pub fn in_memory() -> Result<Self, StorageError> {
@@ -1942,6 +1994,8 @@ fn migrate(connection: &mut Connection) -> Result<(), StorageError> {
             3
         } else if is_schema(&tables, &V4_TABLES) {
             4
+        } else if is_schema(&tables, &V5_TABLES) {
+            5
         } else {
             return Err(StorageError::ForeignDatabase);
         }
@@ -1957,6 +2011,7 @@ fn migrate(connection: &mut Connection) -> Result<(), StorageError> {
             2 => contains_schema(&tables, &V2_TABLES),
             3 => contains_schema(&tables, &V3_TABLES),
             4 => contains_schema(&tables, &V4_TABLES),
+            5 => contains_schema(&tables, &V5_TABLES),
             _ => false,
         };
         if !has_core {
@@ -1976,6 +2031,9 @@ fn migrate(connection: &mut Connection) -> Result<(), StorageError> {
     }
     if version < 4 {
         transaction.execute_batch(V4_SCHEMA)?;
+    }
+    if version < 5 {
+        transaction.execute_batch(V5_SCHEMA)?;
     }
     transaction.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
 
@@ -2528,6 +2586,18 @@ fn now_ms() -> i64 {
         .min(i64::MAX as u128) as i64
 }
 
+fn restrict_inventory_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{AuditActor, ItemSelection, LocalStore, NewItem, StorageError};
@@ -2594,7 +2664,7 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 4);
+        assert_eq!(store.schema_version().unwrap(), 5);
         assert_eq!(status, "draft");
         assert_eq!(line_count, 1);
         assert_eq!(event_count, 2);
