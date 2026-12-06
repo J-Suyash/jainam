@@ -109,6 +109,26 @@ entry.
   and clients retain history needed for a later review UI; the conflict list
   shows the server's current revisions.
 
+## Desktop sync panel
+
+The purchase page has a **Sync** button in the navigation bar. It opens an
+inline panel for server URL, user ID, PIN, and device name.
+
+- **Sign in** authenticates and caches only the device token; the PIN is cleared
+  from the field and never written to SQLite or the raw draft snapshot.
+- **Sync now** uses the cached token when valid, otherwise the entered PIN.
+- **Sign out** clears the token but keeps all local bills, drafts, pending
+  operations and conflicts.
+- **Retry conflicts** reapplies reviewed pulled operations; it never claims a
+  three-way merge.
+- Login/sync run on GPUI's background executor. The open bill is not silently
+  replaced; reopen/search bills to see remote changes.
+- The navigation subtitle shows cached signed-in/expired/signed-out state plus
+  pending and conflict counts.
+
+Local app use remains unauthenticated by design until the separate offline PIN
+verifier/login gate is implemented.
+
 ## Setup
 
 Build the server and client:

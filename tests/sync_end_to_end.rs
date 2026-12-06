@@ -11,7 +11,7 @@ use jainam_inventory::purchase_document::{
     capture_from_ui_snapshot,
 };
 use jainam_inventory::storage::{AuditActor, LocalStore, SyncCatalogItem};
-use jainam_inventory::sync_client::{SyncClient, run_sync};
+use jainam_inventory::sync_client::{SyncClient, login_database, run_sync, sync_database};
 use jainam_inventory::sync_protocol::{PROTOCOL, PushRequest, SyncOperation, SyncOrigin};
 use jainam_inventory::sync_server::{ServerConfig, SyncServer, serve_on};
 use serde_json::json;
@@ -480,6 +480,39 @@ fn loopback_http_login_push_pull_and_status() {
 
     let status = client.status().unwrap();
     assert_eq!(status.server_seq, 1);
+}
+
+#[test]
+fn shared_gui_helpers_login_then_sync_with_cached_token() {
+    let fixture = Fixture::new();
+    let config = ServerConfig::new(
+        fixture.path("state.sqlite3"),
+        fixture.path("inventory.sqlite3"),
+    );
+    let mut bootstrap = SyncServer::open(&config).unwrap();
+    bootstrap.add_user("owner", "Owner", "123456").unwrap();
+    drop(bootstrap);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let _ = serve_on(listener, config);
+    });
+    for _ in 0..50 {
+        if std::net::TcpStream::connect(address).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let server = format!("http://{address}");
+    let database = fixture.path("client.sqlite3");
+    let device = Uuid::new_v4();
+    let login =
+        login_database(&database, &server, "owner", "123456", device, "GUI counter").unwrap();
+    assert_eq!(login.login_name, "owner");
+    let outcome = sync_database(&database, &server, "owner", None, device, "GUI counter").unwrap();
+    assert_eq!(outcome.summary.conflicts, 0);
+    assert_eq!(outcome.pending, 0);
+    assert_eq!(outcome.server_seq, Some(0));
 }
 
 #[test]

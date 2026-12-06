@@ -44,7 +44,7 @@ cargo build --release --features sync-server --bin jainam-sync-server
 cargo build --release --features sync --bin jainam-sync
 ```
 
-Devices continue working without the server. Only explicit drafts and completed purchases replicate; stale edits are rejected and kept locally. HTTP is LAN-scoped; terminate TLS externally for untrusted networks. The GUI sync panel and three-way merge review are not wired yet.
+Devices continue working without the server. Only explicit drafts and completed purchases replicate; stale edits are rejected and kept locally. HTTP is LAN-scoped; terminate TLS externally for untrusted networks. The purchase page has a Sync panel for server URL, user, PIN and device; the PIN is never stored, and sync runs in the background. Three-way merge UI is still pending.
 
 ## Repository privacy and releases
 

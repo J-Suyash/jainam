@@ -7,6 +7,7 @@
 use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
+use std::path::Path;
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
@@ -550,6 +551,93 @@ fn operation_document_id(payload: &Value) -> Option<Uuid> {
         .or_else(|| payload.get("document_id"))
         .and_then(Value::as_str)
         .and_then(|value| Uuid::parse_str(value).ok())
+}
+
+/// Result of one GUI/CLI replication run.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SyncOutcome {
+    pub summary: SyncRunSummary,
+    pub server_seq: Option<i64>,
+    pub pending: usize,
+    pub conflicts: Vec<crate::storage::SyncConflictRecord>,
+}
+
+/// Store the login token and connection identity without ever storing the PIN.
+pub fn login_database(
+    database: &Path,
+    server: &str,
+    login: &str,
+    pin: &str,
+    device_id: Uuid,
+    device_name: &str,
+) -> Result<LoginResponse, SyncError> {
+    let mut store = LocalStore::open(database)?;
+    let mut client = SyncClient::new(server, device_id, device_name)?;
+    let response = client.login(login, pin)?;
+    store.sync_state_set("sync_server", server)?;
+    store.sync_state_set("sync_login", login)?;
+    store.sync_state_set("sync_device_id", &device_id.to_string())?;
+    store.sync_state_set("sync_device_name", device_name)?;
+    store.sync_state_set("sync_token", &response.token)?;
+    store.sync_state_set(
+        "sync_token_expires_at_ms",
+        &response.expires_at_ms.to_string(),
+    )?;
+    Ok(response)
+}
+
+/// Synchronize one database using a cached token, or a supplied PIN when the
+/// token is missing/expired. Used by both the CLI and the GPUI panel.
+pub fn sync_database(
+    database: &Path,
+    server: &str,
+    login: &str,
+    pin: Option<&str>,
+    device_id: Uuid,
+    device_name: &str,
+) -> Result<SyncOutcome, SyncError> {
+    let mut store = LocalStore::open(database)?;
+    let mut client = SyncClient::new(server, device_id, device_name)?;
+    let same_connection = store.sync_state_get("sync_server")?.as_deref() == Some(server)
+        && store.sync_state_get("sync_login")?.as_deref() == Some(login);
+    if same_connection {
+        if let (Some(token), Some(expiry)) = (
+            store.sync_state_get("sync_token")?,
+            store
+                .sync_state_get("sync_token_expires_at_ms")?
+                .and_then(|value| value.parse::<i64>().ok()),
+        ) {
+            if expiry > now_ms() {
+                client.set_token(token, expiry);
+            }
+        }
+    }
+    if !client.token_valid(now_ms()) {
+        let pin = pin.ok_or_else(|| {
+            SyncError::Protocol("sign in to the sync server before syncing".into())
+        })?;
+        let response = client.login(login, pin)?;
+        store.sync_state_set("sync_server", server)?;
+        store.sync_state_set("sync_login", login)?;
+        store.sync_state_set("sync_device_id", &device_id.to_string())?;
+        store.sync_state_set("sync_device_name", device_name)?;
+        store.sync_state_set("sync_token", &response.token)?;
+        store.sync_state_set(
+            "sync_token_expires_at_ms",
+            &response.expires_at_ms.to_string(),
+        )?;
+    }
+    let summary = run_sync(&mut store, &mut client)?;
+    let status = client.status().ok();
+    let server_seq = status.map(|status| status.server_seq);
+    let pending = store.pending_sync_operations(200)?.len();
+    let conflicts = store.sync_conflicts()?;
+    Ok(SyncOutcome {
+        summary,
+        server_seq,
+        pending,
+        conflicts,
+    })
 }
 
 pub fn now_ms() -> i64 {

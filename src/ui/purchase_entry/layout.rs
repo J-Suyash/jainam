@@ -16,6 +16,7 @@ impl PurchaseEntryView {
             .flex()
             .flex_col()
             .child(self.workspace_navigation(cx))
+            .children(self.render_sync_panel(cx))
             .children(self.render_local_db_banner(cx))
             .child(
                 div()
@@ -73,11 +74,6 @@ impl PurchaseEntryView {
                             .text_color(theme::accent())
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Purchases"),
-                    )
-                    .child(
-                        div()
-                            .text_color(theme::ink_muted())
-                            .child("Offline purchases · full accounting pending"),
                     ),
             )
             .child(
@@ -104,14 +100,25 @@ impl PurchaseEntryView {
                             )
                             .child(
                                 div()
+                                    .max_w(px(360.))
+                                    .truncate()
                                     .text_size(px(9.5))
                                     .text_color(theme::ink_muted())
-                                    .child(format!(
-                                        "Local workspace · device {} · sync not connected",
-                                        &self.device_id.to_string()[..8]
-                                    )),
+                                    .child(self.sync_nav_subtitle()),
                             ),
                     )
+                    .child(self.view_button(
+                        "Sync",
+                        None,
+                        self.sync_toggle_focus.clone(),
+                        ButtonAction::ToggleSync,
+                        if self.show_sync {
+                            ButtonStyle::Active
+                        } else {
+                            ButtonStyle::Secondary
+                        },
+                        cx,
+                    ))
                     .child(self.view_button(
                         "History",
                         None,

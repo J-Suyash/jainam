@@ -161,6 +161,7 @@ impl PurchaseEntryView {
                 self.refresh_saved_search(cx);
                 self.refresh_history();
                 self.refresh_party_matches(cx);
+                let _ = self.refresh_sync_cached();
                 self.status = format!(
                     "Completed locally · revision {} · payable ₹{} · paid ₹{} · outstanding ₹{}. Stock, supplier facts, input GST and item defaults saved together. Full accounting pending.{}{}",
                     receipt.revision,
@@ -369,6 +370,7 @@ impl PurchaseEntryView {
                 self.refresh_saved_search(cx);
                 self.refresh_party_matches(cx);
                 self.refresh_item_matches(cx);
+                let _ = self.refresh_sync_cached();
                 self.status = format!(
                     "Local inventory database connected at {}. Offline catalog searches and purchase saves are available; no remote server is required.",
                     self.database_path.display()

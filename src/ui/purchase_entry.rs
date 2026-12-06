@@ -42,6 +42,7 @@ mod completion;
 mod date;
 mod edit;
 mod layout;
+mod sync_panel;
 const DRAFT_KEY: &str = "active-purchase";
 const SUGGESTION_LIMIT: usize = 8;
 const DUPLICATE_CHECK_LIMIT: usize = 20;
@@ -350,6 +351,12 @@ enum ButtonAction {
     CancelDuplicateCompletion,
     RetryDatabase,
     ToggleHistory,
+    ToggleSync,
+    SyncLogin,
+    SyncNow,
+    SyncSignOut,
+    SyncRetryConflicts,
+    SyncClose,
 }
 
 /// Which editor field a table cell routes a click to. Derived-amount columns map
@@ -834,6 +841,9 @@ pub struct PurchaseEntryView {
     history_focus: FocusHandle,
     show_history: bool,
     history: Vec<PurchaseHistoryOperation>,
+    show_sync: bool,
+    sync_toggle_focus: FocusHandle,
+    sync_panel: sync_panel::SyncPanelState,
     document_id: Uuid,
     typed_revision: i64,
     /// Stable per-install device identity, persisted in the raw snapshot so it is
@@ -980,6 +990,10 @@ impl PurchaseEntryView {
         // derived from the id so re-registration is byte-identical.
         let device_id = Uuid::new_v4();
         let device_display_name = format!("Device-{}", &device_id.to_string()[..8]);
+        // Connection fields come only from device-local sync_state. A PIN is
+        // never read from or written to storage; the field starts empty.
+        let sync_panel =
+            sync_panel::SyncPanelState::new(cx, local_store.as_ref(), &device_display_name);
         Self {
             supplier,
             supplier_party_id: None,
@@ -1013,6 +1027,9 @@ impl PurchaseEntryView {
             history_focus: focus_handle(cx),
             show_history: false,
             history: Vec::new(),
+            show_sync: false,
+            sync_toggle_focus: focus_handle(cx),
+            sync_panel,
             document_id: Uuid::new_v4(),
             typed_revision: 0,
             device_id,
@@ -2903,6 +2920,12 @@ impl PurchaseEntryView {
                 window.focus(&self.line_form.item_name.read(cx).handle());
                 cx.notify();
             }
+            ButtonAction::ToggleSync => self.toggle_sync(window, cx),
+            ButtonAction::SyncLogin => self.sync_login(window, cx),
+            ButtonAction::SyncNow => self.sync_now(window, cx),
+            ButtonAction::SyncSignOut => self.sync_sign_out(window, cx),
+            ButtonAction::SyncRetryConflicts => self.sync_retry_conflicts(window, cx),
+            ButtonAction::SyncClose => self.close_sync(window, cx),
         }
     }
 
@@ -3826,6 +3849,7 @@ impl PurchaseEntryView {
                 self.save_conflict = None;
                 // Refresh only the active search; no automatic recent list.
                 self.refresh_saved_search(cx);
+                let _ = self.refresh_sync_cached();
             }
             Err(error) => {
                 if let StorageError::StaleRevision {
@@ -4067,7 +4091,13 @@ impl PurchaseEntryView {
         window.focus_prev();
     }
 
-    fn on_dismiss(&mut self, _: &Dismiss, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
+        if self.show_sync {
+            // Escape closes the inline sync panel before any other panel or
+            // confirmation, then restores the barcode working focus.
+            self.close_sync(window, cx);
+            return;
+        }
         if self.pending_duplicate_complete.is_some() {
             self.pending_duplicate_complete = None;
             self.status = "Cancelled duplicate-invoice completion; no effects applied.".into();
