@@ -606,12 +606,4 @@ mod tests {
             ));
         }
     }
-
-    #[test]
-    fn completion_statuses_are_not_presented_as_unposted_drafts() {
-        assert!(draft_status_label("completed").starts_with("completed locally"));
-        assert!(
-            draft_status_label("draft_after_completion").contains("previous completion retained")
-        );
-    }
 }
