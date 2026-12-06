@@ -168,6 +168,8 @@ token in the app is not acceptable.
 - [x] Run workflow; installer/ZIP/exe verified by CI smoke test.
 - [x] Rebuild Linux binaries with current fixes.
 - [ ] Manual Windows GUI/scanner test by owner; collect logs if anything fails.
+- [ ] Remove the `VCRUNTIME140.dll` external dependency (static CRT or bundled runtime).
+- [ ] Decide whether to hide the console window for normal GUI launches.
 - [ ] Resolve the extra Linux release asset described below.
 - [ ] Updater helper + backup/migration/rollback.
 - [ ] In-app update notifier/checker.
@@ -188,6 +190,17 @@ Verified assets:
 - `jainam-inventory-0.1.0-alpha.4.exe`
 - `jainam-linux-v0.1.0-alpha.4.tar.gz` (built and headless-checked locally)
 - `latest.json`, `SHA256SUMS.txt`, release notes
+
+The repository is now **public**, so release assets can be downloaded without a
+GitHub account. The Windows executable imports `VCRUNTIME140.dll`; machines
+without the Visual C++ 2015–2022 x64 redistributable must install it
+(`https://aka.ms/vs/17/release/vc_redist.x64.exe`). A future build can remove this
+external dependency by linking the MSVC CRT statically or bundling the runtime.
+The native build is console-subsystem, so a console window accompanies the UI.
+
+Linux direct asset:
+`https://github.com/J-Suyash/jainam/releases/download/v0.1.0-alpha.4/jainam-linux-v0.1.0-alpha.4.tar.gz`
+(SHA-256 `f0ac69fe1e92e8860b5594fbdb4e7236ccb834f5d7663136cd49c71d85e1b227`).
 
 An additional asset, `jainam-linux-0.1.0-alpha.4-x86_64.tar.gz`, appeared from a
 separate session/run. Its embedded binary has the same SHA-256 as the local

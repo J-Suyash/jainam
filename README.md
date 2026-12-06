@@ -14,6 +14,54 @@ New suppliers are saved and linked automatically inside bill completion; the sep
 cargo run --features desktop
 ```
 
+### Windows (alpha)
+
+Requirements:
+
+- Windows 10 or 11, 64-bit, with a working Direct3D 11 GPU driver.
+- Microsoft Visual C++ 2015–2022 Redistributable (x64) if
+  `VCRUNTIME140.dll` is not already installed:
+  <https://aka.ms/vs/17/release/vc_redist.x64.exe>.
+- No Python, Node.js, .NET, Rust toolchain, SDK, or separate shader files are
+  needed for the packaged build.
+
+Recommended: run `jainam-book-house-setup-<version>.exe` from the GitHub
+release. It is per-user (no admin), lets you choose the install folder, creates
+Desktop and Start-menu shortcuts, and includes an uninstaller. The build is not
+code-signed, so SmartScreen may show “Unknown publisher”; choose **More info →
+Run anyway** only if you downloaded it from this repository.
+
+Portable alternative: extract `jainam-book-house-portable-<version>.zip` and run
+`jainam-inventory.exe`. The standalone `jainam-inventory-<version>.exe` also runs
+without installation.
+
+The Windows build is a console-subsystem executable, so a console window
+accompanies the UI; closing it closes the application. Uninstalling keeps your
+database.
+
+### Linux (alpha)
+
+Download `jainam-linux-v<version>.tar.gz`, then:
+
+```sh
+tar -xzf jainam-linux-v<version>.tar.gz
+./jainam-linux-v<version>/jainam-inventory
+```
+
+Requirements: 64-bit Linux with X11/XCB, `xkbcommon`, and a GPU driver supported
+by GPUI. No root installation is needed.
+
+### Diagnostics
+
+Logs are written under the data directory in `logs/`. Headless checks do not open
+a window:
+
+```sh
+jainam-inventory --version
+jainam-inventory --db-check
+jainam-inventory --db-check --db-path /path/to/inventory.sqlite3
+```
+
 The local database and missing parent directories are created automatically in the platform's app-data directory. Set `JAINAM_DB_PATH` to reuse a particular existing file. An open failure shows the exact error/path with **Retry local database**; it never resets the file or silently switches to another database. Raw session autosave is a separate sibling SQLite file.
 
 ## Diagnostics and headless mode
