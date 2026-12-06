@@ -1,6 +1,6 @@
 # Jainam Book House — status, decisions and operating notes
 
-Updated: 2026-12-06 · app version `0.1.0-alpha.4`
+Updated: 2026-12-06 · app version `0.1.0-alpha.5`
 
 This file records the current plan and the answers already given by the owner so
 work does not drift. It contains no business data.
@@ -177,7 +177,21 @@ token in the app is not acceptable.
 - [ ] Optional local Windows VM setup.
 - [ ] Full accounting, authentication, sync, printing, undo (separate phases).
 
-## Current release (v0.1.0-alpha.4)
+## Current release (v0.1.0-alpha.5)
+
+Source fixes for the owner-reported UI issues:
+
+- focused toggles activate once with Enter or Space (no key-up double-fire);
+- **Save supplier now** shows a self-dismissing confirmation toast;
+- the item rate is labelled **Purchase Rate**;
+- saved-bill search loads today's bills 50 at a time, supports a From/To range,
+  appends the next 50 near the end, and uses compact payment/party/invoice rows.
+
+Linux release was built and headless-checked locally before upload. The Windows
+workflow is run manually with `publish_release` enabled; its run id and verified
+assets will be recorded after it completes.
+
+## Previous release (v0.1.0-alpha.4)
 
 Manual Windows workflow run `47618020093` completed successfully: tests, native
 build, headless DB create/migrate, NSIS build, silent install/uninstall smoke

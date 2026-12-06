@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-alpha.5
 
 - **Fixed toggle reversion:** focused buttons now rely on GPUI's single
   Enter/Space key-up activation, so clicking/keying "Hide contact" and other
