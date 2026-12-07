@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased (master-slave-sync)
+
+- **Left sidebar navigation:** a collapsible rail on the left lists the pages
+  (Purchases, Sync, Server). It slides out when the cursor reaches the window's
+  left edge and hides once the cursor moves into the content; the ☰ button in
+  the top bar pins it open. Clicking ☰ again hides it until the edge is
+  hovered again.
+- **Sync and Server are separate pages:** the sync login/server forms and the
+  embedded server controls (start/stop, add/revoke user) no longer push the
+  purchase workspace down. They fill the main area on their own page, reached
+  from the sidebar; Escape or the page's close button returns to Purchases.
+- **Quieter auto-discovery:** automatic server discovery on first focus no
+  longer opens the sync page; the result appears in the top-bar subtitle.
+
 ## 0.1.0-alpha.5
 
 - **Fixed toggle reversion:** focused buttons now rely on GPUI's single

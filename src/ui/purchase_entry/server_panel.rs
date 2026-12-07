@@ -169,7 +169,11 @@ impl ServerPanelState {
         }
     }
 
-    fn is_running(&self) -> bool {
+    pub(super) fn focus_initial(&self, window: &mut Window, cx: &App) {
+        window.focus(&self.bind_ip.read(cx).handle());
+    }
+
+    pub(super) fn is_running(&self) -> bool {
         self.running.is_some()
     }
 
@@ -228,7 +232,7 @@ impl PurchaseEntryView {
         &self,
         cx: &mut Context<Self>,
     ) -> Option<gpui::Stateful<Div>> {
-        if !self.show_server {
+        if self.nav_page != NavPage::Server {
             return None;
         }
         let running = self.server_panel.is_running();
@@ -236,13 +240,12 @@ impl PurchaseEntryView {
             .id("server-panel")
             .flex()
             .flex_col()
+            .flex_1()
+            .min_h_0()
             .gap_2()
             .px_4()
             .py_2()
             .bg(theme::panel_alt())
-            .border_b_1()
-            .border_color(theme::border())
-            .max_h(px(360.))
             .overflow_y_scroll();
         panel = panel.child(
             div()
@@ -447,20 +450,20 @@ impl PurchaseEntryView {
     }
 
     pub(super) fn toggle_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.show_server {
+        if self.nav_page == NavPage::Server {
             self.close_server(window, cx);
             return;
         }
-        self.show_server = true;
+        self.nav_page = NavPage::Server;
         window.focus(&self.server_panel.bind_ip.read(cx).handle());
         cx.notify();
     }
 
     pub(super) fn close_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.show_server {
+        if self.nav_page != NavPage::Server {
             return;
         }
-        self.show_server = false;
+        self.nav_page = NavPage::Purchases;
         self.status = if self.server_panel.is_running() {
             "Closed the server panel. The server is still running in the background; use Server to manage or stop it.".into()
         } else {

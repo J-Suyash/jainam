@@ -14,8 +14,9 @@
 //! working-session authority for unfinished input.
 
 use gpui::{
-    App, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight, KeyBinding, Render, Rgba,
-    ScrollHandle, ScrollWheelEvent, SharedString, Window, actions, div, prelude::*, px,
+    App, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight, KeyBinding, MouseMoveEvent,
+    Render, Rgba, ScrollHandle, ScrollWheelEvent, SharedString, Window, actions, div, prelude::*,
+    px,
 };
 use jainam_inventory::pricing::{
     self, BillAdjustmentInput, BillAmounts, DiscountKind, GstInput, LineAmounts, LineInput,
@@ -328,6 +329,16 @@ struct Toast {
     generation: u64,
 }
 
+/// Which page the main content area shows. The sidebar navigates between the
+/// purchase workspace and the sync/server pages, so those controls stop
+/// pushing the whole workspace down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NavPage {
+    Purchases,
+    Sync,
+    Server,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ButtonStyle {
     Primary,
@@ -366,6 +377,8 @@ enum ButtonAction {
     CancelDuplicateCompletion,
     RetryDatabase,
     ToggleHistory,
+    NavPurchases,
+    ToggleSidebar,
     ToggleSync,
     SyncLogin,
     SyncNow,
@@ -883,10 +896,19 @@ pub struct PurchaseEntryView {
     search_load_more_focus: FocusHandle,
     show_history: bool,
     history: Vec<PurchaseHistoryOperation>,
-    show_sync: bool,
+    /// Which page fills the main content area. Sync and Server live on their
+    /// own pages instead of pushing the workspace down.
+    nav_page: NavPage,
+    /// Whether the sidebar rail is currently rendered. Hover near the left
+    /// edge opens it; moving into the content closes it unless pinned.
+    sidebar_open: bool,
+    /// Explicit pin from the sidebar toggle button. When pinned the sidebar
+    /// stays open regardless of cursor position.
+    sidebar_pinned: bool,
+    sidebar_toggle_focus: FocusHandle,
+    purchases_nav_focus: FocusHandle,
     sync_toggle_focus: FocusHandle,
     sync_panel: sync_panel::SyncPanelState,
-    show_server: bool,
     server_toggle_focus: FocusHandle,
     server_panel: server_panel::ServerPanelState,
     document_id: Uuid,
@@ -1093,10 +1115,13 @@ impl PurchaseEntryView {
             search_load_more_focus: focus_handle(cx),
             show_history: false,
             history: Vec::new(),
-            show_sync: false,
+            nav_page: NavPage::Purchases,
+            sidebar_open: false,
+            sidebar_pinned: false,
+            sidebar_toggle_focus: focus_handle(cx),
+            purchases_nav_focus: focus_handle(cx),
             sync_toggle_focus: focus_handle(cx),
             sync_panel,
-            show_server: false,
             server_toggle_focus: focus_handle(cx),
             server_panel,
             document_id: Uuid::new_v4(),
@@ -1252,10 +1277,10 @@ impl PurchaseEntryView {
     }
 
     pub fn focus_initial(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.show_sync {
-            self.sync_panel.focus_initial(window, cx);
-        } else {
-            window.focus(&self.line_form.barcode.read(cx).handle());
+        match self.nav_page {
+            NavPage::Sync => self.sync_panel.focus_initial(window, cx),
+            NavPage::Server => self.server_panel.focus_initial(window, cx),
+            NavPage::Purchases => window.focus(&self.line_form.barcode.read(cx).handle()),
         }
     }
 
@@ -3219,6 +3244,16 @@ impl PurchaseEntryView {
                 window.focus(&self.line_form.item_name.read(cx).handle());
                 cx.notify();
             }
+            ButtonAction::NavPurchases => {
+                self.nav_page = NavPage::Purchases;
+                window.focus(&self.line_form.barcode.read(cx).handle());
+                cx.notify();
+            }
+            ButtonAction::ToggleSidebar => {
+                self.sidebar_pinned = !self.sidebar_pinned;
+                self.sidebar_open = self.sidebar_pinned;
+                cx.notify();
+            }
             ButtonAction::ToggleSync => self.toggle_sync(window, cx),
             ButtonAction::SyncLogin => self.sync_login(window, cx),
             ButtonAction::SyncNow => self.sync_now(window, cx),
@@ -4394,17 +4429,38 @@ impl PurchaseEntryView {
         window.focus_next();
     }
 
+    /// Slide the sidebar out when the cursor reaches the left edge and hide it
+    /// once the cursor travels into the content area. The hysteresis band past
+    /// the sidebar width keeps the rail from flickering at the boundary, and an
+    /// explicit pin (toggle button) overrides hover handling entirely.
+    fn on_mouse_move(&mut self, _: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        const SIDEBAR_EDGE_REVEAL_PX: f32 = 10.0;
+        const SIDEBAR_WIDTH_PX: f32 = 232.0;
+        const SIDEBAR_HYSTERESIS_PX: f32 = 36.0;
+
+        let x = f32::from(window.mouse_position().x);
+        // Open when pinned, when the cursor is at the reveal edge, or while it
+        // stays within the sidebar plus a hysteresis band past its width.
+        let open = self.sidebar_pinned
+            || x <= SIDEBAR_EDGE_REVEAL_PX
+            || (self.sidebar_open && x <= SIDEBAR_WIDTH_PX + SIDEBAR_HYSTERESIS_PX);
+        if open != self.sidebar_open {
+            self.sidebar_open = open;
+            cx.notify();
+        }
+    }
+
     fn on_focus_prev(&mut self, _: &FocusPrev, window: &mut Window, _: &mut Context<Self>) {
         window.focus_prev();
     }
 
     fn on_dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
-        if self.show_server {
+        if self.nav_page == NavPage::Server {
             self.close_server(window, cx);
             return;
         }
-        if self.show_sync {
-            // Escape closes the inline sync panel before any other panel or
+        if self.nav_page == NavPage::Sync {
+            // Escape closes the sync page before any other panel or
             // confirmation, then restores the barcode working focus.
             self.close_sync(window, cx);
             return;
@@ -4575,6 +4631,7 @@ impl Render for PurchaseEntryView {
             .on_action(cx.listener(Self::on_focus_next))
             .on_action(cx.listener(Self::on_focus_prev))
             .on_action(cx.listener(Self::on_dismiss))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_action(cx.listener(Self::on_next_field))
             .on_action(cx.listener(Self::on_add_item))
             .on_action(cx.listener(Self::on_focus_search))

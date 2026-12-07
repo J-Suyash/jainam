@@ -1,6 +1,6 @@
-//! Inline master/slave sync and login panel.
+//! Master/slave sync and login page.
 //!
-//! The panel edits only device-local connection settings. The PIN lives in the
+//! The page edits only device-local connection settings. The PIN lives in the
 //! in-memory text field for one request and is never written to `sync_state`,
 //! the raw draft snapshot, or a log. Login and sync run on GPUI's background
 //! executor; only the small, local status/cache reads happen on the UI thread.
@@ -226,7 +226,7 @@ impl PurchaseEntryView {
     }
 
     pub(super) fn render_sync_panel(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<Div>> {
-        if !self.show_sync {
+        if self.nav_page != NavPage::Sync {
             return None;
         }
 
@@ -242,13 +242,12 @@ impl PurchaseEntryView {
             .id("sync-panel")
             .flex()
             .flex_col()
+            .flex_1()
+            .min_h_0()
             .gap_2()
             .px_4()
             .py_2()
             .bg(theme::panel_alt())
-            .border_b_1()
-            .border_color(theme::border())
-            .max_h(px(300.))
             .overflow_y_scroll();
 
         panel = panel.child(
@@ -489,22 +488,22 @@ impl PurchaseEntryView {
     }
 
     pub(super) fn toggle_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.show_sync {
+        if self.nav_page == NavPage::Sync {
             self.close_sync(window, cx);
             return;
         }
         // Cached counts/token state can change from CLI or another process.
         let _ = self.refresh_sync_cached();
-        self.show_sync = true;
+        self.nav_page = NavPage::Sync;
         cx.notify();
         window.focus(&self.sync_panel.server.read(cx).handle());
     }
 
     pub(super) fn close_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.show_sync {
+        if self.nav_page != NavPage::Sync {
             return;
         }
-        self.show_sync = false;
+        self.nav_page = NavPage::Purchases;
         self.status = if self.sync_panel.is_busy() {
             "Closed the sync panel. The background request is still running and will report when it finishes. No bill was replaced.".to_string()
         } else {
@@ -520,9 +519,8 @@ impl PurchaseEntryView {
             return;
         }
         self.sync_panel.discovering = true;
-        if auto {
-            self.show_sync = true;
-        }
+        // Auto-discovery does not yank the user onto the Sync page; the result
+        // is reported in the status line and the nav/sidebar subtitle instead.
         self.set_sync_status(
             if auto {
                 "Searching the local network for a sync server…".to_string()
