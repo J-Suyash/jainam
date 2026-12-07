@@ -209,6 +209,12 @@ fn server_field(label_text: &'static str, input: Entity<TextInput>) -> Div {
         .child(input)
 }
 
+fn primary_lan_ip() -> Option<std::net::IpAddr> {
+    let socket = std::net::UdpSocket::bind(("0.0.0.0", 0)).ok()?;
+    socket.connect(("8.8.8.8", 80)).ok()?;
+    socket.local_addr().ok().map(|address| address.ip())
+}
+
 fn server_status_color(kind: StatusKind) -> Rgba {
     match kind {
         StatusKind::Info => theme::accent(),
@@ -549,6 +555,15 @@ impl PurchaseEntryView {
         };
         let http_url = format!("http://{local_host}:{http_port}");
         let saved = settings.save(&self.server_panel.settings_path);
+        let lan_note = if settings.bind_ip.trim() == "0.0.0.0" {
+            match primary_lan_ip() {
+                Some(ip) => format!(" LAN clients can use http://{ip}:{http_port}."),
+                None => " Use Find server on a client, or enter this machine's LAN IP manually."
+                    .to_string(),
+            }
+        } else {
+            String::new()
+        };
         let users = server
             .lock()
             .map(|core| core.user_count().unwrap_or(0))
@@ -568,7 +583,7 @@ impl PurchaseEntryView {
         self.server_panel.users = users;
         self.server_panel.sequence = sequence;
         self.server_panel.status = format!(
-            "Server running. Local URL {http_url}. Discovery port {discovery_port}. Another counter can use Find server or enter the LAN address manually."
+            "Server running. Local URL {http_url}. Discovery port {discovery_port}.{lan_note} Another counter can use Find server or enter the LAN address manually."
         );
         self.server_panel.status_kind = StatusKind::Info;
         self.server_panel.error = saved
