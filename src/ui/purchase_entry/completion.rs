@@ -273,9 +273,8 @@ impl PurchaseEntryView {
                 self.frozen_completion = None;
                 self.frozen_calculation = None;
                 self.frozen_pricing_fingerprint = None;
-                if self.payments.is_empty() && self.payment_mode == PaymentMode::Cash {
+                if self.payments.is_empty() {
                     self.payments_touched = false;
-                    self.push_default_cash_payment(cx);
                 }
             }
             Some(Err(error)) => {

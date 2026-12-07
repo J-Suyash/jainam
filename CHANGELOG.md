@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.0-alpha.8 (master-slave-sync)
+
+- **Invoice date defaults to today:** a new bill opens with the bill date set
+  to the local database's today (dd/mm/yyyy); every new bill resets it.
+- **Barcode/ISBN autofill:** typing or scanning a stored barcode/ISBN into the
+  barcode field queries the item master immediately and fills the pending
+  line's name, group and HSN. Rate and quantity are never guessed.
+- **No automatic cash payment:** new bills start with an empty payment set.
+  Rows are added only via "Add payment source" and can all be removed; an
+  empty set is treated as an unpaid bill.
+- **Search popup dismissal:** the saved-bill search popup closes on Escape and
+  on any click outside it. Clicks inside the popup (date fields, Apply/Today/
+  All dates, result rows) keep it open.
+
 ## 0.1.0-alpha.7 (master-slave-sync)
 
 - **Connect/sign-in screen:** with no configured sync server the app opens on

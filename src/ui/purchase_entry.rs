@@ -14,9 +14,9 @@
 //! working-session authority for unfinished input.
 
 use gpui::{
-    App, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight, KeyBinding, MouseMoveEvent,
-    Render, Rgba, ScrollHandle, ScrollWheelEvent, SharedString, Window, actions, div, prelude::*,
-    px,
+    App, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight, KeyBinding, MouseDownEvent,
+    MouseButton, MouseMoveEvent, Render, Rgba, ScrollHandle, ScrollWheelEvent, SharedString,
+    Window, actions, div, prelude::*, px,
 };
 use jainam_inventory::pricing::{
     self, BillAdjustmentInput, BillAmounts, DiscountKind, GstInput, LineAmounts, LineInput,
@@ -878,6 +878,12 @@ pub struct PurchaseEntryView {
     search_scroll: ScrollHandle,
     search_has_more: bool,
     search_load_scheduled: bool,
+    /// Set by the search popup's own mousedown so the root outside-click
+    /// handler can tell a click inside the popup from one outside it.
+    search_popup_clicked: bool,
+    /// Last barcode text the fast catalog autofill looked up, so repeated
+    /// observer firings do not re-query the same text.
+    barcode_autofill_query: Option<String>,
     payments: Vec<PaymentRow>,
     payments_touched: bool,
     syncing_payment_defaults: bool,
@@ -1043,6 +1049,17 @@ impl PurchaseEntryView {
             email: text_input(cx, "Optional email"),
             address: text_input(cx, "Supplier address"),
         };
+        // The invoice date defaults to the local database's today so a new bill
+        // rarely needs the field retyped; reopening a saved draft overwrites it
+        // from the stored value.
+        if let Some(today) = local_store
+            .as_ref()
+            .and_then(|store| store.today_local_date().ok())
+        {
+            supplier.bill_date.update(cx, |input, cx| {
+                input.set_content(today, cx);
+            });
+        }
 
         let bill_discount_value = text_input(cx, "0");
         bill_discount_value.update(cx, |input, cx| input.set_content("0", cx));
@@ -1058,7 +1075,8 @@ impl PurchaseEntryView {
         for numeric in [&bill_discount_value, &freight, &roundoff] {
             enable_numeric(numeric, cx);
         }
-        let initial_payment = new_payment_row(PaymentMethod::Cash, "", "", true, cx);
+        // No payment row is added automatically. A new bill starts unpaid; the
+        // user adds Cash/Bank/UPI rows explicitly via "Add payment source".
 
         // Stable device identity for item-create and audit attribution. Persisted in the
         // raw snapshot; a restart never regenerates it. The display name is
@@ -1104,7 +1122,9 @@ impl PurchaseEntryView {
             search_scroll: ScrollHandle::new(),
             search_has_more: false,
             search_load_scheduled: false,
-            payments: vec![initial_payment],
+            search_popup_clicked: false,
+            barcode_autofill_query: None,
+            payments: Vec::new(),
             payments_touched: false,
             syncing_payment_defaults: false,
             completed_revision: None,
@@ -1352,6 +1372,8 @@ impl PurchaseEntryView {
         let barcode = self.line_form.barcode.clone();
         cx.observe(&barcode, |this, _, cx| {
             this.clear_stale_item_link_if_identifier_changed(cx);
+            // A stored barcode/ISBN fills the pending line immediately.
+            this.autofill_line_from_barcode(cx);
             this.autosave(cx);
             cx.notify();
         })
@@ -2308,6 +2330,16 @@ impl PurchaseEntryView {
         let Some(item) = self.item_matches.get(index).cloned() else {
             return;
         };
+        self.apply_item_suggestion(item, cx);
+    }
+
+    /// Fill the pending line from a chosen suggestion: the catalog identity
+    /// link plus the name/barcode/HSN/group fields. Clears the suggestion list.
+    fn apply_item_suggestion(
+        &mut self,
+        item: catalog::ItemSuggestion,
+        cx: &mut Context<Self>,
+    ) {
         self.line_form.item_id = item.item_id;
         self.line_form.identity = normalize_identity(item.item_id, item.identity);
         self.line_form.linked_name = Some(item.name.clone());
@@ -2346,6 +2378,54 @@ impl PurchaseEntryView {
 
         self.item_matches.clear();
         self.item_highlight = 0;
+        self.autosave(cx);
+        cx.notify();
+    }
+
+    /// Fast catalog lookup on the barcode/ISBN box: when the typed text is an
+    /// exactly stored barcode, the pending line is filled from the item master
+    /// (name, group, HSN). Kept synchronous like the item-name suggestions —
+    /// one indexed SQLite read for changed text only — so a scanner burst
+    /// autofills without any visible delay.
+    fn autofill_line_from_barcode(&mut self, cx: &mut Context<Self>) {
+        if self.loading_document {
+            return;
+        }
+        let query = self.line_form.barcode.read(cx).content().trim().to_string();
+        if query.len() < 3
+            || self.line_form.linked_barcode.as_deref() == Some(query.as_str())
+            || self.barcode_autofill_query.as_deref() == Some(query.as_str())
+        {
+            return;
+        }
+        self.barcode_autofill_query = Some(query.clone());
+        let Some(store) = self.local_store.as_ref() else {
+            return;
+        };
+        let matches = match store.search_purchase_items(&query, 5) {
+            Ok(matches) => matches,
+            Err(_) => return,
+        };
+        let matched = match matches
+            .into_iter()
+            .find(|match_item| match_item.barcode.eq_ignore_ascii_case(&query))
+        {
+            Some(matched) => matched,
+            None => return,
+        };
+        let suggestion = catalog::ItemSuggestion {
+            item_id: Some(matched.item_id),
+            name: matched.name,
+            barcode: matched.barcode,
+            hsn: matched.hsn_code,
+            group: matched.group_name,
+            custom_group: String::new(),
+            identity: IdentityResolution::ExplicitManual,
+            from_session: false,
+        };
+        self.apply_item_suggestion(suggestion, cx);
+        self.status = "Barcode matched a stored item; name, group and HSN were filled from the catalog. Rate and quantity still need your entries.".to_string();
+        self.status_kind = StatusKind::Info;
         self.autosave(cx);
         cx.notify();
     }
@@ -2498,22 +2578,12 @@ impl PurchaseEntryView {
                     ));
                 }
             }
-            None => {
-                if PaymentMode::from_key(&str_at(&supplier, "payment_mode")) == PaymentMode::Cash
-                    && self.completed_revision.is_none()
-                {
-                    let row = new_payment_row(PaymentMethod::Cash, "", "", true, cx);
-                    self.payments.push(row);
-                }
-            }
+            None => {}
         }
-        let default_payment_set = self.payments.len() == 1
-            && self.payments[0].method == PaymentMethod::Cash
-            && self.payments[0].auto_amount;
         self.payments_touched = value
             .get("payments_touched")
             .and_then(Value::as_bool)
-            .unwrap_or(!default_payment_set);
+            .unwrap_or(self.payments.is_empty());
         if self.completed_revision.is_some() {
             self.payments_touched = true;
         }
@@ -2925,7 +2995,7 @@ impl PurchaseEntryView {
             .update(cx, |input, cx| input.set_content("0", cx));
     }
 
-    fn reset_payment_state_for_new_bill(&mut self, cx: &mut Context<Self>) {
+    fn reset_payment_state_for_new_bill(&mut self, _cx: &mut Context<Self>) {
         self.payments.clear();
         self.payments_touched = false;
         self.syncing_payment_defaults = false;
@@ -2936,31 +3006,14 @@ impl PurchaseEntryView {
         self.frozen_calculation = None;
         self.frozen_pricing_fingerprint = None;
         self.history.clear();
-        self.push_default_cash_payment(cx);
-    }
-
-    fn push_default_cash_payment(&mut self, cx: &mut Context<Self>) {
-        let row = new_payment_row(PaymentMethod::Cash, "", "", true, cx);
-        let payment_id = row.payment_id;
-        self.payments.push(row);
-        self.observe_payment_row(payment_id, cx);
     }
 
     fn set_payment_mode(&mut self, mode: PaymentMode, cx: &mut Context<Self>) {
         if mode == self.payment_mode {
             return;
         }
-        // Credit starts with the untouched automatic cash row removed (zero
-        // paid). Once the user has edited the payment set, never re-add a
-        // default full-cash row on a mode switch.
-        if mode == PaymentMode::Credit && !self.payments_touched {
-            if self.payments.len() == 1 && self.payments[0].auto_amount {
-                self.payments.clear();
-            }
-        }
-        if mode == PaymentMode::Cash && self.payments.is_empty() && !self.payments_touched {
-            self.push_default_cash_payment(cx);
-        }
+        // The payment set is entirely user-managed: switching modes never adds
+        // or removes rows, so an unpaid bill stays unpaid by choice.
         self.payment_mode = mode;
         self.invalidate_pending_completion();
         self.autosave(cx);
@@ -3138,6 +3191,15 @@ impl PurchaseEntryView {
             Some(baseline) => baseline != &self.build_snapshot(cx),
             None => false,
         }
+    }
+
+    /// Today's day-first text from the local database clock; blank when no
+    /// store is open (the dd/mm/yyyy placeholder still explains the format).
+    fn today_text(&self) -> String {
+        self.local_store
+            .as_ref()
+            .and_then(|store| store.today_local_date().ok())
+            .unwrap_or_default()
     }
 
     fn normalize_bill_date(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
@@ -3982,7 +4044,8 @@ impl PurchaseEntryView {
         self.supplier_party_id = None;
         self.supplier_linked_name = None;
         set_text(&self.supplier.invoice_number, "", cx);
-        set_text(&self.supplier.bill_date, "", cx);
+        // The invoice date defaults to today on every new bill.
+        set_text(&self.supplier.bill_date, self.today_text(), cx);
         set_text(&self.supplier.supplier_name, "", cx);
         set_text(&self.supplier.contact, "", cx);
         set_text(&self.supplier.gstin, "", cx);
@@ -4444,6 +4507,24 @@ impl PurchaseEntryView {
     /// once the cursor travels into the content area. The hysteresis band past
     /// the sidebar width keeps the rail from flickering at the boundary, and an
     /// explicit pin (toggle button) overrides hover handling entirely.
+    /// Close the saved-bill search popup on any click that did not land inside
+    /// it. The popup container marks its own mousedown first (descendants run
+    /// before this root listener in the bubble phase), so a click on Apply, a
+    /// date field or a result row keeps the popup open.
+    fn on_global_mouse_down(
+        &mut self,
+        _: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let clicked_in_popup = self.search_popup_clicked;
+        self.search_popup_clicked = false;
+        if !clicked_in_popup && self.search_checked {
+            self.search_checked = false;
+            cx.notify();
+        }
+    }
+
     fn on_mouse_move(&mut self, _: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         const SIDEBAR_EDGE_REVEAL_PX: f32 = 10.0;
         const SIDEBAR_WIDTH_PX: f32 = 232.0;
@@ -4474,6 +4555,18 @@ impl PurchaseEntryView {
             // Escape closes the sync page before any other panel or
             // confirmation, then restores the barcode working focus.
             self.close_sync(window, cx);
+            return;
+        }
+        if self.search_checked {
+            // Escape closes the saved-bill search popup first; a second Escape
+            // falls through to the other dismissable panels.
+            self.search_checked = false;
+            self.status =
+                "Closed the saved-bill search popup. The typed search text and applied range were kept."
+                    .to_string();
+            self.status_kind = StatusKind::Info;
+            window.focus(&self.line_form.barcode.read(cx).handle());
+            cx.notify();
             return;
         }
         if self.pending_duplicate_complete.is_some() {
@@ -4643,6 +4736,7 @@ impl Render for PurchaseEntryView {
             .on_action(cx.listener(Self::on_focus_prev))
             .on_action(cx.listener(Self::on_dismiss))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_global_mouse_down))
             .on_action(cx.listener(Self::on_next_field))
             .on_action(cx.listener(Self::on_add_item))
             .on_action(cx.listener(Self::on_focus_search))
@@ -4817,6 +4911,12 @@ impl PurchaseEntryView {
                 .flex_col()
                 .gap_1()
                 .p_2()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseDownEvent, _, _| {
+                        this.search_popup_clicked = true;
+                    }),
+                )
                 .child(range_row)
                 .child(body)
                 .children(self.search_has_more.then(|| {
