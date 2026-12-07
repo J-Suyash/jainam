@@ -1070,6 +1070,13 @@ impl PurchaseEntryView {
         let sync_panel =
             sync_panel::SyncPanelState::new(cx, local_store.as_ref(), &device_display_name);
         let server_panel = server_panel::ServerPanelState::new(cx, &database_path);
+        // Startup gate: with no configured sync server the app opens on the
+        // Sync page (connect + sign-in). "Close sync"/Escape returns to
+        // Purchases; a successful sign-in also lands there.
+        let has_server = local_store
+            .as_ref()
+            .and_then(|store| store.sync_state_get("sync_server").ok().flatten())
+            .is_some_and(|value| !value.trim().is_empty());
         Self {
             supplier,
             supplier_party_id: None,
@@ -1115,7 +1122,11 @@ impl PurchaseEntryView {
             search_load_more_focus: focus_handle(cx),
             show_history: false,
             history: Vec::new(),
-            nav_page: NavPage::Purchases,
+            nav_page: if has_server {
+                NavPage::Purchases
+            } else {
+                NavPage::Sync
+            },
             sidebar_open: false,
             sidebar_pinned: false,
             sidebar_toggle_focus: focus_handle(cx),

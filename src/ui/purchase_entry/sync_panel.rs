@@ -668,6 +668,10 @@ impl PurchaseEntryView {
                     ));
                 }
                 self.set_sync_status(text, StatusKind::Info, cx);
+                // The connect/sign-in screen has done its job; go to the
+                // workspace so the user is never left on a settings page.
+                self.nav_page = NavPage::Purchases;
+                cx.notify();
             }
             Err(error) => {
                 self.sync_panel.pending_fields = None;

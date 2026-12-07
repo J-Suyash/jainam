@@ -1,7 +1,11 @@
 # Changelog
 
-## 0.1.0-alpha.6 (master-slave-sync)
+## 0.1.0-alpha.7 (master-slave-sync)
 
+- **Connect/sign-in screen:** with no configured sync server the app opens on
+  the Sync page (server URL discovery, sign-in, device name) instead of the
+  workspace. Escape or "Close sync" returns to Purchases, and a successful
+  sign-in lands there automatically.
 - **Left sidebar navigation:** a collapsible rail on the left lists the pages
   (Purchases, Sync, Server). It slides out when the cursor reaches the window's
   left edge and hides once the cursor moves into the content; the ☰ button in
