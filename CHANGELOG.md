@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (master-slave-sync)
+## 0.1.0-alpha.6 (master-slave-sync)
 
 - **Left sidebar navigation:** a collapsible rail on the left lists the pages
   (Purchases, Sync, Server). It slides out when the cursor reaches the window's
