@@ -3,35 +3,115 @@
 //! The window hosts the purchase-entry page. Raw UI input is persisted to a
 //! standalone UI-draft SQLite database. Completion posts local purchase/stock
 //! facts atomically; full accounting and remote synchronization remain deferred.
+//!
+//! Diagnostics always go to a dated file next to the database (`logs/`). The
+//! same binary supports `--version` and `--db-check`, which creates/migrates a
+//! database and exits without opening a window. That mode is used by CI and the
+//! future updater to validate database handling on Windows without GUI control.
 
 mod local_startup;
 mod ui;
 
+use std::env;
+use std::path::{Path, PathBuf};
+
 use gpui::{
     App, AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
+use jainam_inventory::logging;
 use local_startup::{drafts_path_for, local_database_path, open_draft_store, open_local_store};
 
 use crate::ui::purchase_entry::PurchaseEntryView;
 
+#[derive(Clone, Copy)]
+enum Mode {
+    Gui,
+    Version,
+    DbCheck,
+    Help,
+}
+
+struct Args {
+    mode: Mode,
+    db_path: Option<PathBuf>,
+}
+
 fn main() {
-    let database_path = match local_database_path() {
-        Ok(path) => path,
-        Err(error) => {
-            eprintln!("Cannot determine a persistent local inventory path: {error}");
-            return;
+    let args = match parse_args() {
+        Ok(args) => args,
+        Err(message) => {
+            eprintln!("{message}\nRun with --help for usage.");
+            std::process::exit(2);
         }
     };
+
+    match args.mode {
+        Mode::Version => {
+            println!("Jainam Book House inventory {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        Mode::Help => {
+            print_help();
+            return;
+        }
+        Mode::Gui | Mode::DbCheck => {}
+    }
+
+    let database_path = match args.db_path.clone().or_else(|| local_database_path().ok()) {
+        Some(path) => path,
+        None => {
+            eprintln!("Cannot determine a persistent local inventory path.");
+            std::process::exit(1);
+        }
+    };
+    let log_dir = database_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join("logs");
+    let log_path = logging::init(&log_dir);
+    logging::info(format!(
+        "starting version={} os={} arch={} mode={} db={}",
+        env!("CARGO_PKG_VERSION"),
+        env::consts::OS,
+        env::consts::ARCH,
+        match args.mode {
+            Mode::DbCheck => "db-check",
+            _ => "gui",
+        },
+        database_path.display()
+    ));
+
+    if let Mode::DbCheck = args.mode {
+        std::process::exit(run_db_check(&database_path, log_path.as_deref()));
+    }
+
     let (local_store, database_status) = match open_local_store(&database_path) {
-        Ok(store) => (
-            Some(store),
-            format!("inventory DB ready: {}", database_path.display()),
-        ),
+        Ok(store) => {
+            let schema = store.schema_version().unwrap_or(-1);
+            logging::info(format!(
+                "inventory database opened: schema={schema} path={}",
+                database_path.display()
+            ));
+            (
+                Some(store),
+                format!(
+                    "inventory DB ready (schema {schema}): {}",
+                    database_path.display()
+                ),
+            )
+        }
         Err(error) => {
             let detail = format!(
                 "inventory DB could not be opened: {error} ({})",
                 database_path.display()
             );
+            logging::error(format!(
+                "{detail}; see log {}",
+                log_path
+                    .as_ref()
+                    .map_or_else(|| "unavailable".into(), |path| path.display().to_string())
+            ));
             eprintln!("{detail}");
             (None, detail)
         }
@@ -39,9 +119,16 @@ fn main() {
 
     let drafts_path = drafts_path_for(&database_path);
     let (draft_store, drafts_status) = open_draft_store(&drafts_path);
+    if draft_store.is_none() {
+        logging::warn(format!("draft store unavailable: {drafts_status}"));
+    }
 
+    let log_note = log_path.as_ref().map_or_else(
+        || "logging unavailable".to_string(),
+        |path| format!("Logs: {}", path.display()),
+    );
     let build_note = format!(
-        "Native GPUI 0.2.2 build. {database_status}. Local UI draft store: {drafts_status}. \
+        "Native GPUI 0.2.2 build. {database_status}. Local UI draft store: {drafts_status}. {log_note}. \
          Purchase completion saves locally with stock, supplier payment/balance and input GST. \
          Full accounting is pending; printing, login and remote sync are deferred."
     );
@@ -85,4 +172,84 @@ fn main() {
             })
             .expect("failed to install the purchase-entry view");
     });
+}
+
+fn run_db_check(database_path: &Path, log_path: Option<&Path>) -> i32 {
+    println!("Jainam Book House inventory {}", env!("CARGO_PKG_VERSION"));
+    println!("OS: {} {}", env::consts::OS, env::consts::ARCH);
+    println!("Database: {}", database_path.display());
+    if let Some(path) = log_path {
+        println!("Log: {}", path.display());
+    }
+
+    let store = match open_local_store(database_path) {
+        Ok(store) => store,
+        Err(error) => {
+            logging::error(format!("db-check failed to open database: {error}"));
+            eprintln!("Inventory database failed: {error}");
+            return 1;
+        }
+    };
+    let schema = store.schema_version().unwrap_or(-1);
+    let integrity = store
+        .integrity_check()
+        .unwrap_or_else(|error| format!("error: {error}"));
+    println!("Inventory schema: {schema}");
+    println!("Integrity: {integrity}");
+    logging::info(format!(
+        "db-check inventory schema={schema} integrity={integrity}"
+    ));
+
+    let drafts_path = drafts_path_for(database_path);
+    let (draft, status) = open_draft_store(&drafts_path);
+    println!("Session draft store: {status}");
+    if draft.is_none() {
+        logging::warn(format!("db-check draft store unavailable: {status}"));
+    }
+
+    if integrity == "ok" { 0 } else { 1 }
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut mode = Mode::Gui;
+    let mut db_path = None;
+    let mut arguments = env::args().skip(1);
+    while let Some(argument) = arguments.next() {
+        match argument.as_str() {
+            "--version" | "-V" => mode = Mode::Version,
+            "--help" | "-h" => mode = Mode::Help,
+            "--db-check" => mode = Mode::DbCheck,
+            "--db-path" => {
+                let value = arguments
+                    .next()
+                    .ok_or_else(|| "--db-path requires a file path".to_string())?;
+                db_path = Some(PathBuf::from(value));
+            }
+            _ if argument.starts_with("--db-path=") => {
+                let value = argument.trim_start_matches("--db-path=");
+                if value.is_empty() {
+                    return Err("--db-path requires a file path".to_string());
+                }
+                db_path = Some(PathBuf::from(value));
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    Ok(Args { mode, db_path })
+}
+
+fn print_help() {
+    println!(
+        "Jainam Book House inventory {}\n\
+         \n\
+         Usage: jainam-inventory [--db-path PATH] [--db-check | --version | --help]\n\
+         \n\
+         --db-path PATH   Use this inventory SQLite file (same as JAINAM_DB_PATH).\n\
+         --db-check       Create/migrate the database, print schema/integrity, exit.\n\
+         --version        Print the application version and exit.\n\
+         --help           Show this help.\n\
+         \n\
+         Without --db-check, the desktop purchase-entry window opens.",
+        env!("CARGO_PKG_VERSION")
+    );
 }

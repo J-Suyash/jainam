@@ -414,7 +414,9 @@ fn removed_item_stock_is_reversed_and_highest_nonblank_default_wins() {
 
 #[test]
 fn v3_draft_migrates_to_v4_without_replacing_catalog() {
-    let root = PathBuf::from("/tmp/opencode").join(format!("jainam-v3-test-{}", Uuid::new_v4()));
+    let root = std::env::temp_dir()
+        .join("jainam-tests")
+        .join(format!("jainam-v3-test-{}", Uuid::new_v4()));
     fs::create_dir_all(&root).unwrap();
     let path = root.join("inventory.sqlite3");
     let raw = Connection::open(&path).unwrap();

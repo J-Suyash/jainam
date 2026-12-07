@@ -610,6 +610,9 @@ pub struct PurchaseSearchResult {
     pub supplier_invoice_number: String,
     pub supplier_name: Option<String>,
     pub bill_date: String,
+    /// Stored bill payment mode (`cash`/`credit`); used by the compact search
+    /// dropdown without loading the whole document.
+    pub payment_mode: String,
     pub status: String,
     pub revision: i64,
     /// Frozen payable when the document was priced; `None` when incomplete.

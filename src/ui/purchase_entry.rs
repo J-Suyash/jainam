@@ -14,8 +14,8 @@
 //! working-session authority for unfinished input.
 
 use gpui::{
-    App, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight, KeyBinding, KeyDownEvent,
-    Render, Rgba, SharedString, Window, actions, div, prelude::*, px,
+    App, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight, KeyBinding, Render, Rgba,
+    ScrollHandle, ScrollWheelEvent, SharedString, Window, actions, div, prelude::*, px,
 };
 use jainam_inventory::pricing::{
     self, BillAdjustmentInput, BillAmounts, DiscountKind, GstInput, LineAmounts, LineInput,
@@ -31,6 +31,7 @@ use jainam_inventory::storage::{AuditActor, CreatePurchaseItemOnAdd, LocalStore,
 use jainam_inventory::ui_drafts::{DraftError, DraftStore};
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::time::Duration;
 use uuid::Uuid;
 
 use super::text_input::TextInput;
@@ -47,6 +48,10 @@ mod sync_panel;
 const DRAFT_KEY: &str = "active-purchase";
 const SUGGESTION_LIMIT: usize = 8;
 const DUPLICATE_CHECK_LIMIT: usize = 20;
+/// Saved-bill search loads this many rows per page.
+const BILL_SEARCH_PAGE_SIZE: usize = 50;
+/// Fetch another page when the user is this close to the end of the loaded list.
+const BILL_SEARCH_PREFETCH_ROWS: usize = 10;
 
 actions!(
     jainam_app,
@@ -314,6 +319,15 @@ enum StatusKind {
     Error,
 }
 
+/// A transient, self-dismissing confirmation shown over the workspace. It is
+/// separate from the persistent status line so an explicit catalog save is
+/// visibly acknowledged even when the user is not looking at the footer.
+struct Toast {
+    message: SharedString,
+    kind: StatusKind,
+    generation: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ButtonStyle {
     Primary,
@@ -366,6 +380,10 @@ enum ButtonAction {
     ServerRevokeUser,
     ServerRefresh,
     ServerClose,
+    SearchApplyRange,
+    SearchToday,
+    SearchAllDates,
+    SearchLoadMore,
 }
 
 /// Which editor field a table cell routes a click to. Derived-amount columns map
@@ -801,7 +819,7 @@ fn new_bill_snapshot(mut snapshot: Value, document_id: Uuid) -> Value {
 
 fn focus_field_for_price_error(field: &str, tax_mode: TaxMode) -> FocusField {
     match field {
-        "Vendor rate" => FocusField::Rate,
+        "Purchase Rate" => FocusField::Rate,
         "Quantity" => FocusField::Qty,
         "Item discount" => FocusField::Discount,
         "SGST" => FocusField::Sgst,
@@ -836,6 +854,17 @@ pub struct PurchaseEntryView {
     freight: Entity<TextInput>,
     roundoff: Entity<TextInput>,
     search: Entity<TextInput>,
+    search_from: Entity<TextInput>,
+    search_to: Entity<TextInput>,
+    /// The validated range currently applied to the saved-bill query. The text
+    /// fields may hold unapplied edits; results always use these values.
+    search_range_from: Option<String>,
+    search_range_to: Option<String>,
+    /// Local today's date (`dd/mm/yyyy`) captured when the store opened.
+    search_today: String,
+    search_scroll: ScrollHandle,
+    search_has_more: bool,
+    search_load_scheduled: bool,
     payments: Vec<PaymentRow>,
     payments_touched: bool,
     syncing_payment_defaults: bool,
@@ -848,6 +877,10 @@ pub struct PurchaseEntryView {
     database_path: PathBuf,
     retry_database_focus: FocusHandle,
     history_focus: FocusHandle,
+    search_apply_focus: FocusHandle,
+    search_today_focus: FocusHandle,
+    search_all_dates_focus: FocusHandle,
+    search_load_more_focus: FocusHandle,
     show_history: bool,
     history: Vec<PurchaseHistoryOperation>,
     show_sync: bool,
@@ -902,6 +935,8 @@ pub struct PurchaseEntryView {
     item_error: Option<String>,
     status: String,
     status_kind: StatusKind,
+    toast: Option<Toast>,
+    toast_generation: u64,
     form_error: Option<String>,
     show_help: bool,
     show_supplier_details: bool,
@@ -978,7 +1013,11 @@ impl PurchaseEntryView {
             bill_date: text_input(cx, "dd/mm/yyyy"),
             supplier_name: text_input(cx, "Supplier / party name"),
             contact: text_input(cx, "Phone"),
-            gstin: text_input(cx, "Optional GSTIN"),
+            gstin: {
+                let gstin = text_input(cx, "GSTIN · 15 characters");
+                gstin.update(cx, |input, cx| input.set_uppercase(true, cx));
+                gstin
+            },
             email: text_input(cx, "Optional email"),
             address: text_input(cx, "Supplier address"),
         };
@@ -992,6 +1031,8 @@ impl PurchaseEntryView {
         // rupee". A restored "0.00" is a manual signed adjustment and stays
         // manual, so old drafts are not silently reinterpreted.
         let search = text_input(cx, "Search bills by invoice or supplier…");
+        let search_from = text_input(cx, "dd/mm/yyyy");
+        let search_to = text_input(cx, "dd/mm/yyyy");
         for numeric in [&bill_discount_value, &freight, &roundoff] {
             enable_numeric(numeric, cx);
         }
@@ -1026,6 +1067,14 @@ impl PurchaseEntryView {
             freight,
             roundoff,
             search,
+            search_from,
+            search_to,
+            search_range_from: None,
+            search_range_to: None,
+            search_today: String::new(),
+            search_scroll: ScrollHandle::new(),
+            search_has_more: false,
+            search_load_scheduled: false,
             payments: vec![initial_payment],
             payments_touched: false,
             syncing_payment_defaults: false,
@@ -1038,6 +1087,10 @@ impl PurchaseEntryView {
             database_path,
             retry_database_focus: focus_handle(cx),
             history_focus: focus_handle(cx),
+            search_apply_focus: focus_handle(cx),
+            search_today_focus: focus_handle(cx),
+            search_all_dates_focus: focus_handle(cx),
+            search_load_more_focus: focus_handle(cx),
             show_history: false,
             history: Vec::new(),
             show_sync: false,
@@ -1088,6 +1141,8 @@ impl PurchaseEntryView {
             item_error: None,
             status: "Session draft ready. Item and bill amounts preview live from the entered values. Raw fields autosave locally; use Save bill draft to store a typed draft. An explicit Add can create an item master; bill completion, stock, ledger, supplier balance and accounting/default updates are not implemented in this build.".to_string(),
             status_kind: StatusKind::Info,
+            toast: None,
+            toast_generation: 0,
             form_error: None,
             show_help: false,
             show_supplier_details: true,
@@ -1161,8 +1216,10 @@ impl PurchaseEntryView {
         if self.baseline_snapshot.is_none() {
             self.baseline_snapshot = Some(self.build_snapshot(cx));
         }
-        // Search results appear only after an explicit query. Bills with blank
-        // invoice numbers can still be found by supplier name.
+        // Browse today's bills by default, then filter by invoice/supplier and an
+        // optional explicit date range. Bills with blank invoice numbers can
+        // still be found by supplier name.
+        self.initialize_search_range(cx);
         self.refresh_saved_search(cx);
         let has_server = self
             .local_store
@@ -1173,6 +1230,25 @@ impl PurchaseEntryView {
             self.discover_sync_server(true, cx);
         }
         cx.notify();
+    }
+
+    /// Default the saved-bill dropdown to the local business day. A missing or
+    /// unreadable store leaves both bounds blank (all dates) so the search is
+    /// still usable; the DB-unavailable banner explains the missing catalog.
+    fn initialize_search_range(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = self.local_store.as_ref() else {
+            return;
+        };
+        let Ok(today) = store.today_local_date() else {
+            return;
+        };
+        self.search_today = today.clone();
+        self.search_range_from = Some(today.clone());
+        self.search_range_to = Some(today.clone());
+        self.search_from
+            .update(cx, |input, cx| input.set_content(today.clone(), cx));
+        self.search_to
+            .update(cx, |input, cx| input.set_content(today, cx));
     }
 
     pub fn focus_initial(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1596,49 +1672,201 @@ impl PurchaseEntryView {
         window.focus(&handle);
     }
 
-    fn reset_result_focuses(&mut self, count: usize, cx: &mut Context<Self>) {
-        self.result_focuses = (0..count.min(5)).map(|_| focus_handle(cx)).collect();
+    fn ensure_result_focuses(&mut self, cx: &mut Context<Self>) {
+        const MAX_KEYBOARD_ROWS: usize = 200;
+        let target = self.search_results.len().min(MAX_KEYBOARD_ROWS);
+        while self.result_focuses.len() < target {
+            self.result_focuses.push(focus_handle(cx));
+        }
+        self.result_focuses.truncate(target);
     }
 
-    /// Refresh explicit search only; there is no automatic recent list.
+    /// Refresh explicit search only; there is no automatic recent list. The
+    /// result list is paged: the first query loads today's bills (or the applied
+    /// range) 50 at a time, and the scroll handler appends another 50 near the
+    /// end.
     fn refresh_saved_search(&mut self, cx: &mut Context<Self>) {
         self.refresh_search(cx);
     }
 
     fn refresh_search(&mut self, cx: &mut Context<Self>) {
-        let fragment = self.search.read(cx).content().trim().to_string();
-        if fragment.is_empty() {
-            self.search_results.clear();
-            self.search_error = None;
-            self.search_checked = false;
-            self.reset_result_focuses(0, cx);
-            return;
-        }
+        self.search_has_more = false;
+        self.search_results.clear();
+        self.result_focuses.clear();
+        self.search_scroll.scroll_to_item(0);
+        self.load_search_page(true, cx);
+    }
 
-        self.search_checked = true;
-        let result = self
+    /// Validate the typed From/To fields and apply them to the next query. The
+    /// text itself is never rewritten here, so a partially typed date is not
+    /// mangled; an error asks for a complete dd/mm/yyyy date instead.
+    fn apply_search_range(&mut self, cx: &mut Context<Self>) {
+        let from_raw = self.search_from.read(cx).content().trim().to_string();
+        let to_raw = self.search_to.read(cx).content().trim().to_string();
+        let from = match date::normalize(&from_raw) {
+            Ok(value) => value,
+            Err(error) => {
+                self.search_error = Some(format!("From date: {error}"));
+                self.search_checked = true;
+                self.search_has_more = false;
+                cx.notify();
+                return;
+            }
+        };
+        let to = match date::normalize(&to_raw) {
+            Ok(value) => value,
+            Err(error) => {
+                self.search_error = Some(format!("To date: {error}"));
+                self.search_checked = true;
+                self.search_has_more = false;
+                cx.notify();
+                return;
+            }
+        };
+        if let (Some(from), Some(to)) = (from.as_deref(), to.as_deref()) {
+            let from_key = date::parse_day_first(from).ok();
+            let to_key = date::parse_day_first(to).ok();
+            if let (Some(from_key), Some(to_key)) = (from_key, to_key) {
+                let from_order = (from_key.year, from_key.month, from_key.day);
+                let to_order = (to_key.year, to_key.month, to_key.day);
+                if from_order > to_order {
+                    self.search_error =
+                        Some("From date is after To date. Swap them or clear both.".to_string());
+                    self.search_checked = true;
+                    self.search_has_more = false;
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        self.search_range_from = from;
+        self.search_range_to = to;
+        self.refresh_search(cx);
+        cx.notify();
+    }
+
+    /// Apply the local business day as both bounds; this is the default browse
+    /// mode and the quickest way back from a wider range.
+    fn apply_search_today(&mut self, cx: &mut Context<Self>) {
+        let today = self
             .local_store
             .as_ref()
-            .map(|store| store.search_purchase_documents(&fragment, 20));
+            .and_then(|store| store.today_local_date().ok())
+            .or_else(|| (!self.search_today.is_empty()).then(|| self.search_today.clone()));
+        let Some(today) = today else {
+            self.status = "Today's date is unavailable because the local inventory database could not be read.".to_string();
+            self.status_kind = StatusKind::Warning;
+            cx.notify();
+            return;
+        };
+        self.search_today = today.clone();
+        self.search_range_from = Some(today.clone());
+        self.search_range_to = Some(today.clone());
+        self.search_from
+            .update(cx, |input, cx| input.set_content(today.clone(), cx));
+        self.search_to
+            .update(cx, |input, cx| input.set_content(today, cx));
+        self.refresh_search(cx);
+        cx.notify();
+    }
+
+    /// Clear both bounds so the current fragment searches every saved date.
+    fn apply_search_all_dates(&mut self, cx: &mut Context<Self>) {
+        self.search_range_from = None;
+        self.search_range_to = None;
+        self.search_from.update(cx, |input, cx| input.clear(cx));
+        self.search_to.update(cx, |input, cx| input.clear(cx));
+        self.refresh_search(cx);
+        cx.notify();
+    }
+
+    /// Load one page. `reset` starts at offset zero; otherwise the page is
+    /// appended to the rows already on screen.
+    fn load_search_page(&mut self, reset: bool, cx: &mut Context<Self>) {
+        self.search_checked = true;
+        let fragment = self.search.read(cx).content().trim().to_string();
+        let offset = if reset { 0 } else { self.search_results.len() };
+        let existing: std::collections::HashSet<Uuid> = self
+            .search_results
+            .iter()
+            .map(|row| row.document_id)
+            .collect();
+        let result = self.local_store.as_ref().map(|store| {
+            store.search_purchase_documents_in_range(
+                &fragment,
+                self.search_range_from.as_deref(),
+                self.search_range_to.as_deref(),
+                offset,
+                BILL_SEARCH_PAGE_SIZE + 1,
+            )
+        });
         match result {
-            Some(Ok(results)) => {
-                self.search_results = results;
+            Some(Ok(mut results)) => {
+                let has_more = results.len() > BILL_SEARCH_PAGE_SIZE;
+                results.truncate(BILL_SEARCH_PAGE_SIZE);
+                if reset {
+                    self.search_results = results;
+                } else {
+                    results.retain(|row| !existing.contains(&row.document_id));
+                    self.search_results.extend(results);
+                }
+                self.search_has_more = has_more;
                 self.search_error = None;
-                let count = self.search_results.len();
-                self.reset_result_focuses(count, cx);
+                self.ensure_result_focuses(cx);
             }
             Some(Err(error)) => {
-                self.search_results.clear();
+                if reset {
+                    self.search_results.clear();
+                    self.result_focuses.clear();
+                }
                 self.search_error = Some(error.to_string());
-                self.reset_result_focuses(0, cx);
+                self.search_has_more = false;
             }
             None => {
-                self.search_results.clear();
+                if reset {
+                    self.search_results.clear();
+                    self.result_focuses.clear();
+                }
                 self.search_error =
                     Some("local inventory database unavailable in this session".to_string());
-                self.reset_result_focuses(0, cx);
+                self.search_has_more = false;
             }
         }
+    }
+
+    fn load_more_search_results(&mut self, cx: &mut Context<Self>) {
+        if !self.search_has_more {
+            return;
+        }
+        self.load_search_page(false, cx);
+        cx.notify();
+    }
+
+    /// Fetch the next page when the user scrolls into the last few rows. The
+    /// short delay lets the scroll offset settle before asking the handle for
+    /// the bottom visible row.
+    fn search_scrolled(&mut self, cx: &mut Context<Self>) {
+        if !self.search_has_more || self.search_load_scheduled {
+            return;
+        }
+        self.search_load_scheduled = true;
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(40))
+                .await;
+            weak.update(cx, |this, cx| {
+                this.search_load_scheduled = false;
+                if !this.search_has_more || this.search_results.is_empty() {
+                    return;
+                }
+                let bottom = this.search_scroll.bottom_item();
+                if bottom + BILL_SEARCH_PREFETCH_ROWS >= this.search_results.len() {
+                    this.load_more_search_results(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn refresh_party_matches(&mut self, cx: &mut Context<Self>) {
@@ -1985,6 +2213,12 @@ impl PurchaseEntryView {
         } else {
             StatusKind::Info
         };
+        let toast_kind = self.status_kind;
+        self.show_toast(
+            format!("Supplier \"{name}\" saved to the catalog."),
+            toast_kind,
+            cx,
+        );
         self.form_error = None;
         self.refresh_party_matches(cx);
         self.autosave(cx);
@@ -2830,6 +3064,39 @@ impl PurchaseEntryView {
         }
     }
 
+    /// Show a short-lived confirmation. The generation guard means a newer toast
+    /// is never cleared early by an older timer.
+    fn show_toast(
+        &mut self,
+        message: impl Into<SharedString>,
+        kind: StatusKind,
+        cx: &mut Context<Self>,
+    ) {
+        self.toast_generation = self.toast_generation.wrapping_add(1);
+        let generation = self.toast_generation;
+        self.toast = Some(Toast {
+            message: message.into(),
+            kind,
+            generation,
+        });
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor().timer(Duration::from_secs(4)).await;
+            weak.update(cx, |this, cx| {
+                if this
+                    .toast
+                    .as_ref()
+                    .is_some_and(|toast| toast.generation == generation)
+                {
+                    this.toast = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn working_draft_dirty(&self, cx: &App) -> bool {
         match &self.baseline_snapshot {
             Some(baseline) => baseline != &self.build_snapshot(cx),
@@ -2875,6 +3142,10 @@ impl PurchaseEntryView {
                 }
                 cx.notify();
             }
+            ButtonAction::SearchApplyRange => self.apply_search_range(cx),
+            ButtonAction::SearchToday => self.apply_search_today(cx),
+            ButtonAction::SearchAllDates => self.apply_search_all_dates(cx),
+            ButtonAction::SearchLoadMore => self.load_more_search_results(cx),
             ButtonAction::AddItem => {
                 if self.edit_seq.is_some() {
                     self.commit_row_update(window, cx);
@@ -4182,6 +4453,12 @@ impl PurchaseEntryView {
     fn on_next_field(&mut self, _: &NextField, window: &mut Window, cx: &mut Context<Self>) {
         let focused = window.focused(cx);
         if let Some(focused) = focused {
+            if focused == self.search_from.read(cx).handle()
+                || focused == self.search_to.read(cx).handle()
+            {
+                self.apply_search_range(cx);
+                return;
+            }
             if focused == self.supplier.bill_date.read(cx).handle() {
                 // Leaving the field normalizes a valid date and names an invalid
                 // one without discarding the typed text.
@@ -4289,6 +4566,7 @@ impl Render for PurchaseEntryView {
         self.sync_default_payment_amounts(cx);
         div()
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .bg(theme::app_bg())
@@ -4304,197 +4582,258 @@ impl Render for PurchaseEntryView {
             .on_action(cx.listener(Self::on_suggestion_prev))
             .on_action(cx.listener(Self::on_suggestion_next))
             .child(self.render_workspace(window, cx))
+            .children(self.render_toast())
     }
 }
 
 impl PurchaseEntryView {
-    fn render_search_results(&self, cx: &mut Context<Self>) -> Option<Div> {
-        if self.search_checked {
-            if let Some(error) = self.search_error.as_ref() {
-                return Some(
+    fn render_toast(&self) -> Option<Div> {
+        let toast = self.toast.as_ref()?;
+        let (fg, bg, border) = match toast.kind {
+            StatusKind::Info => (theme::accent(), theme::accent_soft(), theme::accent()),
+            StatusKind::Warning => (theme::warning(), theme::warning_soft(), theme::warning()),
+            StatusKind::Error => (theme::danger(), theme::danger_soft(), theme::danger()),
+        };
+        Some(
+            div()
+                .absolute()
+                .right(px(16.))
+                .bottom(px(64.))
+                .max_w(px(380.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .border_1()
+                .border_color(border)
+                .bg(bg)
+                .shadow_lg()
+                .child(
                     div()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .bg(theme::warning_soft())
-                        .text_size(px(10.))
-                        .text_color(theme::warning())
-                        .child(format!("Saved-draft search unavailable: {error}")),
-                );
-            }
-            if self.search_results.is_empty() {
-                return Some(
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(fg)
+                        .child(toast.message.clone()),
+                )
+                .children((toast.kind != StatusKind::Error).then(|| {
                     div()
-                        .px_2()
-                        .py_1()
-                        .text_size(px(10.))
-                        .text_color(theme::ink_muted())
-                        .child("No saved bill matches this invoice or supplier."),
-                );
-            }
-            return Some(self.render_document_list("Saved bills", &self.search_results, cx));
-        }
-
-        None
+                        .text_size(px(9.))
+                        .text_color(fg)
+                        .opacity(0.7)
+                        .child("saved locally")
+                })),
+        )
     }
 
-    /// Saved-draft rows are mouse-openable and focusable. Enter on a focused
-    /// row opens it; ordinary typing/scanner input stays inside the text field
-    /// that owns focus and never reaches this list.
-    fn render_document_list(
-        &self,
-        title: &'static str,
-        documents: &[PurchaseSearchResult],
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let total = documents.len();
-        div()
+    /// The saved-bill search is a compact, paged popup. It opens for the search
+    /// field, the date filters, or any visible result row, so it does not vanish
+    /// while the user is adjusting the range.
+    fn render_search_results(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.search_checked {
+            return None;
+        }
+        let today_active = !self.search_today.is_empty()
+            && self.search_range_from.as_deref() == Some(self.search_today.as_str())
+            && self.search_range_to.as_deref() == Some(self.search_today.as_str());
+        let all_dates_active = self.search_range_from.is_none() && self.search_range_to.is_none();
+        let applied_from = self
+            .search_range_from
+            .as_deref()
+            .map(date::display_for_raw)
+            .unwrap_or_else(|| "any".to_string());
+        let applied_to = self
+            .search_range_to
+            .as_deref()
+            .map(date::display_for_raw)
+            .unwrap_or_else(|| "any".to_string());
+        let range_row = div()
             .flex()
-            .flex_col()
-            .gap_1()
-            .p_2()
-            .rounded_md()
-            .border_1()
+            .flex_row()
+            .items_end()
+            .gap_2()
+            .pb_1()
+            .border_b_1()
             .border_color(theme::border())
-            .bg(theme::panel())
             .child(
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::ink_soft())
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(9.5))
-                            .text_color(theme::ink_muted())
-                            .child("Enter to open"),
-                    ),
-            )
-            .child(
-                div()
-                    .id("saved-draft-list-scroll")
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .children(documents.iter().take(5).enumerate().map(|(index, result)| {
-                        let document_id = result.document_id;
-                        let invoice_label = if result.supplier_invoice_number.trim().is_empty() {
-                            "(no invoice number)".to_string()
-                        } else {
-                            result.supplier_invoice_number.clone()
-                        };
-                        let for_click = result.clone();
-                        let for_key = result.clone();
-                        let mut row = div()
-                            .id(SharedString::from(format!("open-draft-{document_id}")))
-                            .flex()
-                            .flex_col()
-                            .items_start()
-                            .w_full()
-                            .min_w_0()
-                            .gap_2()
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(theme::border())
-                            .bg(theme::panel_alt())
-                            .hover(|this| this.bg(theme::accent_soft()))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                this.request_reopen(for_click.clone(), window, cx);
-                            }))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .items_start()
-                                    .w_full()
-                                    .min_w_0()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_size(px(10.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme::ink())
-                                            .truncate()
-                                            .child(invoice_label),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(10.5))
-                                            .text_color(theme::ink_soft())
-                                            .truncate()
-                                            .child(result.supplier_name.clone().unwrap_or_else(
-                                                || "Supplier not recorded".to_string(),
-                                            )),
-                                    )
-                                    .child(chip(
-                                        date::display_for_raw(&result.bill_date),
-                                        theme::ink_muted(),
-                                        theme::panel(),
-                                    ))
-                                    .child(chip(
-                                        draft_status_label(&result.status),
-                                        theme::ink_muted(),
-                                        theme::panel(),
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .w_full()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_size(px(9.5))
-                                            .text_color(theme::ink_muted())
-                                            .child(format!("rev {}", result.revision)),
-                                    )
-                                    .child(chip("Open", theme::accent(), theme::accent_soft())),
-                            );
-                        if let Some(focus) = self.result_focuses.get(index).cloned() {
-                            row = row
-                                .track_focus(&focus)
-                                .tab_stop(true)
-                                .focus(|this| {
-                                    this.border_color(theme::accent()).bg(theme::accent_soft())
-                                })
-                                .on_key_down(cx.listener(
-                                    move |this, event: &KeyDownEvent, window, cx| {
-                                        if event.keystroke.key == "enter"
-                                            && !event.keystroke.modifiers.modified()
-                                        {
-                                            cx.stop_propagation();
-                                            this.request_reopen(for_key.clone(), window, cx);
-                                        }
-                                    },
-                                ));
-                        }
-                        row
-                    })),
+                    .w(px(96.))
+                    .child(field_label("From"))
+                    .child(self.search_from.clone()),
             )
-            .children((total > 5).then(|| {
+            .child(
                 div()
-                    .text_size(px(9.5))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .w(px(96.))
+                    .child(field_label("To"))
+                    .child(self.search_to.clone()),
+            )
+            .child(self.mini_button(
+                "Apply",
+                self.search_apply_focus.clone(),
+                ButtonAction::SearchApplyRange,
+                false,
+                cx,
+            ))
+            .child(self.mini_button(
+                "Today",
+                self.search_today_focus.clone(),
+                ButtonAction::SearchToday,
+                today_active,
+                cx,
+            ))
+            .child(self.mini_button(
+                "All dates",
+                self.search_all_dates_focus.clone(),
+                ButtonAction::SearchAllDates,
+                all_dates_active,
+                cx,
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(9.))
                     .text_color(theme::ink_muted())
                     .child(format!(
-                        "{} more saved draft{} — refine the invoice fragment.",
-                        total - 5,
-                        if total - 5 == 1 { "" } else { "s" }
-                    ))
+                        "applied {applied_from}–{applied_to} · {} loaded",
+                        self.search_results.len()
+                    )),
+            );
+
+        let body = if let Some(error) = self.search_error.as_ref() {
+            div()
+                .px_1()
+                .py_2()
+                .text_size(px(10.))
+                .text_color(theme::warning())
+                .child(format!("Saved-bill search unavailable: {error}"))
+        } else if self.search_results.is_empty() {
+            div()
+                .px_1()
+                .py_2()
+                .text_size(px(10.))
+                .text_color(theme::ink_muted())
+                .child("No saved bill matches this fragment in the selected date range.")
+        } else {
+            let list = div()
+                .id("bill-search-popup-list")
+                .flex()
+                .flex_col()
+                .gap_1()
+                .max_h(px(260.))
+                .overflow_y_scroll()
+                .track_scroll(&self.search_scroll)
+                .on_scroll_wheel(cx.listener(|this, _: &ScrollWheelEvent, _window, cx| {
+                    this.search_scrolled(cx);
+                }))
+                .children(
+                    self.search_results
+                        .iter()
+                        .enumerate()
+                        .map(|(index, result)| self.render_search_row(index, result, cx)),
+                );
+            div().w_full().child(list)
+        };
+
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_2()
+                .child(range_row)
+                .child(body)
+                .children(self.search_has_more.then(|| {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .child(self.mini_button(
+                            "Load 50 more",
+                            self.search_load_more_focus.clone(),
+                            ButtonAction::SearchLoadMore,
+                            false,
+                            cx,
+                        ))
+                })),
+        )
+    }
+
+    fn render_search_row(
+        &self,
+        index: usize,
+        result: &PurchaseSearchResult,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let document_id = result.document_id;
+        let for_click = result.clone();
+        let invoice_label = if result.supplier_invoice_number.trim().is_empty() {
+            "(no invoice)".to_string()
+        } else {
+            result.supplier_invoice_number.clone()
+        };
+        let payment = payment_mode_label(&result.payment_mode);
+        let (payment_fg, payment_bg) = if payment.eq_ignore_ascii_case("credit") {
+            (theme::warning(), theme::warning_soft())
+        } else {
+            (theme::accent(), theme::accent_soft())
+        };
+        let mut row = div()
+            .id(SharedString::from(format!("open-draft-{document_id}")))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .h(px(26.))
+            .w_full()
+            .min_w_0()
+            .px_2()
+            .rounded_md()
+            .hover(|this| this.bg(theme::accent_soft()))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.request_reopen(for_click.clone(), window, cx);
             }))
+            .child(chip(payment, payment_fg, payment_bg))
+            .children(
+                result
+                    .supplier_name
+                    .as_ref()
+                    .filter(|name| !name.trim().is_empty())
+                    .map(|name| {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(10.5))
+                            .text_color(theme::ink_soft())
+                            .child(name.clone())
+                    }),
+            )
+            .child(
+                div()
+                    .max_w(px(220.))
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::ink())
+                    .truncate()
+                    .child(invoice_label),
+            );
+        if let Some(focus) = self.result_focuses.get(index).cloned() {
+            row = row
+                .track_focus(&focus)
+                .tab_stop(true)
+                .focus(|this| this.border_1().border_color(theme::accent()));
+        }
+        row
     }
 
     /// Explicit confirmation before a saved draft replaces unsaved working
@@ -4591,7 +4930,10 @@ impl PurchaseEntryView {
                 "Ctrl+Enter",
                 "Add the current item, or Update row while a row is being edited.",
             ))
-            .child(help_line("Ctrl+F", "Focus the saved-draft search field."))
+            .child(help_line(
+                "Ctrl+F",
+                "Focus the saved-bill search. It loads today's bills 50 at a time; From/To plus Apply changes the range.",
+            ))
             .child(help_line(
                 "Ctrl+S",
                 "Save an editable bill draft without changing stock or supplier balances.",
@@ -4665,7 +5007,7 @@ impl PurchaseEntryView {
         };
         let disabled = !button_is_interactive(style);
         div()
-            .id(label.clone())
+            .id(button_element_id(action))
             .flex()
             .flex_row()
             .items_center()
@@ -4691,14 +5033,6 @@ impl PurchaseEntryView {
                     this.handle_button(action, window, cx);
                 }
             }))
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                if !disabled
-                    && is_activation_key(&event.keystroke.key, event.keystroke.modifiers.modified())
-                {
-                    cx.stop_propagation();
-                    this.handle_button(action, window, cx);
-                }
-            }))
             .child(label)
             .children(hint.map(|hint| {
                 div()
@@ -4707,6 +5041,48 @@ impl PurchaseEntryView {
                     .opacity(0.75)
                     .child(hint)
             }))
+    }
+
+    /// Compact button for the search popup header/footer. It is a normal
+    /// focusable div, so GPUI's built-in Enter/Space activation (which fires the
+    /// click listener exactly once on key-up) works without a custom key
+    /// handler.
+    fn mini_button(
+        &self,
+        label: &'static str,
+        focus: FocusHandle,
+        action: ButtonAction,
+        active: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let (bg, fg, border) = if active {
+            (theme::accent_soft(), theme::accent(), theme::accent())
+        } else {
+            (theme::panel(), theme::ink_soft(), theme::border())
+        };
+        div()
+            .id(button_element_id(action))
+            .flex()
+            .items_center()
+            .justify_center()
+            .h(px(22.))
+            .px_2()
+            .rounded_md()
+            .border_1()
+            .border_color(border)
+            .bg(bg)
+            .text_color(fg)
+            .text_size(px(9.5))
+            .font_weight(FontWeight::MEDIUM)
+            .track_focus(&focus)
+            .tab_stop(true)
+            .focus(|this| this.border_color(theme::accent()))
+            .cursor_pointer()
+            .hover(|this| this.bg(theme::accent_soft()))
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.handle_button(action, window, cx);
+            }))
+            .child(label)
     }
 
     fn icon_button(
@@ -4740,23 +5116,7 @@ impl PurchaseEntryView {
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 this.handle_button(action, window, cx);
             }))
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                if is_activation_key(&event.keystroke.key, event.keystroke.modifiers.modified()) {
-                    cx.stop_propagation();
-                    this.handle_button(action, window, cx);
-                }
-            }))
             .child(label)
-    }
-}
-
-fn draft_status_label(status: &str) -> String {
-    match status {
-        "completed" => "completed locally · accounting pending".into(),
-        "draft_after_completion" => "draft edits · previous completion retained".into(),
-        "priced" => "draft · priced preview".to_string(),
-        "incomplete" => "draft · needs fields".to_string(),
-        other => format!("draft · {other}"),
     }
 }
 
@@ -4798,11 +5158,27 @@ fn str_at(value: &Value, key: &str) -> String {
         .to_string()
 }
 
-/// Enter/Space activate a focused button. Modifier chords are reserved so they
-/// cannot double-fire a shortcut, and this is only called by a focused button
-/// (never by the text input or scanner path).
-fn is_activation_key(key: &str, modifiers_modified: bool) -> bool {
-    !modifiers_modified && matches!(key, "enter" | "space")
+/// Stable element identity for a button. Using the action instead of the visible
+/// label keeps focus and element state attached when a toggle's label changes
+/// (for example Contact details ↔ Hide contact).
+fn button_element_id(action: ButtonAction) -> SharedString {
+    SharedString::from(format!("button-{action:?}"))
+}
+
+/// Compact label for the stored bill payment mode.
+fn payment_mode_label(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "cash" => "Cash".to_string(),
+        "credit" => "Credit".to_string(),
+        other if !other.is_empty() => {
+            let mut chars = other.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => "Payment".to_string(),
+            }
+        }
+        _ => "Payment".to_string(),
+    }
 }
 
 /// A disabled visual button is inert: no click or keyboard activation reaches
@@ -4912,6 +5288,14 @@ fn section_title(text: impl Into<SharedString>) -> Div {
         .text_size(px(12.5))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme::ink())
+        .child(text)
+}
+
+fn field_label(text: &'static str) -> Div {
+    div()
+        .text_size(px(10.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme::ink_soft())
         .child(text)
 }
 
@@ -5097,17 +5481,9 @@ mod tests {
             FocusField::Igst
         );
         assert_eq!(
-            focus_field_for_price_error("Vendor rate", TaxMode::SgstCgst),
+            focus_field_for_price_error("Purchase Rate", TaxMode::SgstCgst),
             FocusField::Rate
         );
-    }
-
-    #[test]
-    fn draft_status_is_never_called_completed() {
-        assert_eq!(draft_status_label("priced"), "draft · priced preview");
-        assert_eq!(draft_status_label("incomplete"), "draft · needs fields");
-        assert!(!draft_status_label("priced").contains("complete"));
-        assert!(!draft_status_label("incomplete").contains("completed"));
     }
 
     #[test]
@@ -5203,16 +5579,25 @@ mod tests {
     }
 
     #[test]
-    fn focused_buttons_activate_on_enter_or_space_only_without_modifiers() {
-        assert!(is_activation_key("enter", false));
-        assert!(is_activation_key("space", false));
-        assert!(!is_activation_key("enter", true));
-        assert!(!is_activation_key("space", true));
-        assert!(!is_activation_key("s", false));
+    fn compact_payment_labels_are_readable() {
+        assert_eq!(payment_mode_label("cash"), "Cash");
+        assert_eq!(payment_mode_label("CREDIT"), "Credit");
+        assert_eq!(payment_mode_label("upi"), "Upi");
+        assert_eq!(payment_mode_label(""), "Payment");
         assert!(!button_is_interactive(ButtonStyle::Disabled));
         assert!(button_is_interactive(ButtonStyle::Primary));
         assert!(button_is_interactive(ButtonStyle::Secondary));
         assert!(button_is_interactive(ButtonStyle::Active));
+    }
+
+    #[test]
+    fn toggle_buttons_keep_a_stable_element_id_across_label_changes() {
+        // The visible label of ToggleSupplierDetails changes between
+        // "Contact details" and "Hide contact"; the id must not.
+        let first = button_element_id(ButtonAction::ToggleSupplierDetails);
+        let second = button_element_id(ButtonAction::ToggleSupplierDetails);
+        assert_eq!(first, second);
+        assert_ne!(first, button_element_id(ButtonAction::ToggleHistory));
     }
 
     #[test]

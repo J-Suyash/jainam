@@ -22,7 +22,7 @@ struct TempDb {
 
 impl TempDb {
     fn new() -> Self {
-        let root = PathBuf::from("/tmp/opencode");
+        let root = std::env::temp_dir().join("jainam-tests");
         fs::create_dir_all(&root).expect("temporary root should exist");
         let dir = root.join(format!("jainam-catalog-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).expect("temporary directory should be created");

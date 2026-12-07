@@ -8,6 +8,7 @@
 //! table body, so it stays reachable at every horizontal scroll position.
 
 use super::*;
+use jainam_inventory::supplier_validation::{GstinProgress, gstin_progress};
 
 impl PurchaseEntryView {
     pub(super) fn render_workspace(&self, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -295,13 +296,19 @@ impl PurchaseEntryView {
                             .child(self.search.clone())
                             .children(
                                 (self.search.read(cx).handle().is_focused(window)
+                                    || self.search_from.read(cx).handle().is_focused(window)
+                                    || self.search_to.read(cx).handle().is_focused(window)
+                                    || self.search_apply_focus.is_focused(window)
+                                    || self.search_today_focus.is_focused(window)
+                                    || self.search_all_dates_focus.is_focused(window)
+                                    || self.search_load_more_focus.is_focused(window)
                                     || self
                                         .result_focuses
                                         .iter()
                                         .any(|handle| handle.is_focused(window)))
                                 .then(|| self.render_search_results(cx))
                                 .flatten()
-                                .map(|list| input_dropdown(list, "bill-search-popup")),
+                                .map(search_popup),
                             ),
                     )
                     .child(
@@ -319,6 +326,22 @@ impl PurchaseEntryView {
                 .is_some();
         let catalog_available = self.local_store.is_some();
         let can_save_supplier = supplier_name_ready && catalog_available;
+        let gstin_text = self.supplier.gstin.read(cx).content().to_string();
+        let (gstin_note, gstin_color) = match gstin_progress(&gstin_text) {
+            GstinProgress::Empty => (
+                "Optional · example 27ABCDE1234F1Z5".to_string(),
+                theme::ink_muted(),
+            ),
+            GstinProgress::Incomplete { length } => {
+                (format!("{length}/15 characters"), theme::ink_muted())
+            }
+            GstinProgress::Invalid => (
+                "Invalid pattern: 2 digits, 5 letters, 4 digits, letter, entity, Z, check digit"
+                    .to_string(),
+                theme::danger(),
+            ),
+            GstinProgress::Valid => ("Valid GSTIN format".to_string(), theme::accent()),
+        };
         panel()
             .child(
                 div()
@@ -398,7 +421,19 @@ impl PurchaseEntryView {
                     .pt_2()
                     .child(compact_field("Phone · optional", self.supplier.contact.clone()).w(px(160.)))
                     .child(
-                        compact_field("GSTIN · optional", self.supplier.gstin.clone()).w(px(185.)),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .w(px(230.))
+                            .child(label("GSTIN · optional"))
+                            .child(self.supplier.gstin.clone())
+                            .child(
+                                div()
+                                    .text_size(px(9.0))
+                                    .text_color(gstin_color)
+                                    .child(gstin_note),
+                            ),
                     )
                     .child(
                         compact_field("Email · optional", self.supplier.email.clone()).w(px(240.)),
@@ -586,7 +621,7 @@ impl PurchaseEntryView {
                     .items_end()
                     .gap_2()
                     .mt_2()
-                    .child(compact_field("Vendor rate ₹", self.line_form.rate.clone()).w(px(116.)))
+                    .child(compact_field("Purchase Rate ₹", self.line_form.rate.clone()).w(px(116.)))
                     .child(
                         div()
                             .flex()
@@ -919,7 +954,7 @@ impl PurchaseEntryView {
                 div()
                     .text_size(px(10.5))
                     .text_color(theme::ink_muted())
-                    .child("Enter vendor rate and quantity to preview unit cost and line total."),
+                    .child("Enter Purchase Rate and quantity to preview unit cost and line total."),
             ),
             PreviewAmounts::Invalid(error) => row
                 .child(derived_note("Unit after discount", "—"))
@@ -1787,6 +1822,28 @@ fn input_dropdown(content: Div, id: &'static str) -> gpui::Deferred {
                     .overflow_y_scroll()
                     .child(content),
             ),
+    )
+    .with_priority(100)
+}
+
+/// Saved-bill search popup. It is wider than the search field so the date range
+/// controls and one-line bill rows stay readable; the inner list owns scrolling
+/// and pagination, so this frame deliberately adds none.
+fn search_popup(content: Div) -> gpui::Deferred {
+    gpui::deferred(
+        div()
+            .absolute()
+            .top_full()
+            .right_0()
+            .w(px(600.))
+            .mt_1()
+            .bg(theme::panel())
+            .border_1()
+            .border_color(theme::border())
+            .rounded_md()
+            .shadow_lg()
+            .occlude()
+            .child(content),
     )
     .with_priority(100)
 }

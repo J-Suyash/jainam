@@ -3,6 +3,7 @@ use super::*;
 impl PurchaseEntryView {
     fn completion_error(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
         let message = message.into();
+        jainam_inventory::logging::error(format!("completion stopped: {message}"));
         self.form_error = Some(message.clone());
         self.status = message;
         self.status_kind = StatusKind::Error;
@@ -383,6 +384,10 @@ impl PurchaseEntryView {
                     self.database_path.display()
                 );
                 self.status = self.build_note.clone();
+                jainam_inventory::logging::error(format!(
+                    "database retry failed: {error} path={}",
+                    self.database_path.display()
+                ));
                 self.status_kind = StatusKind::Error;
             }
         }
@@ -602,13 +607,5 @@ mod tests {
                 PaymentSetValidation::Invalid { .. }
             ));
         }
-    }
-
-    #[test]
-    fn completion_statuses_are_not_presented_as_unposted_drafts() {
-        assert!(draft_status_label("completed").starts_with("completed locally"));
-        assert!(
-            draft_status_label("draft_after_completion").contains("previous completion retained")
-        );
     }
 }
