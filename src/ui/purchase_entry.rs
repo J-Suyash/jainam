@@ -42,6 +42,7 @@ mod completion;
 mod date;
 mod edit;
 mod layout;
+mod server_panel;
 mod sync_panel;
 const DRAFT_KEY: &str = "active-purchase";
 const SUGGESTION_LIMIT: usize = 8;
@@ -357,6 +358,14 @@ enum ButtonAction {
     SyncSignOut,
     SyncRetryConflicts,
     SyncClose,
+    SyncDiscover,
+    ToggleServer,
+    ServerStart,
+    ServerStop,
+    ServerAddUser,
+    ServerRevokeUser,
+    ServerRefresh,
+    ServerClose,
 }
 
 /// Which editor field a table cell routes a click to. Derived-amount columns map
@@ -844,6 +853,9 @@ pub struct PurchaseEntryView {
     show_sync: bool,
     sync_toggle_focus: FocusHandle,
     sync_panel: sync_panel::SyncPanelState,
+    show_server: bool,
+    server_toggle_focus: FocusHandle,
+    server_panel: server_panel::ServerPanelState,
     document_id: Uuid,
     typed_revision: i64,
     /// Stable per-install device identity, persisted in the raw snapshot so it is
@@ -994,6 +1006,7 @@ impl PurchaseEntryView {
         // never read from or written to storage; the field starts empty.
         let sync_panel =
             sync_panel::SyncPanelState::new(cx, local_store.as_ref(), &device_display_name);
+        let server_panel = server_panel::ServerPanelState::new(cx, &database_path);
         Self {
             supplier,
             supplier_party_id: None,
@@ -1030,6 +1043,9 @@ impl PurchaseEntryView {
             show_sync: false,
             sync_toggle_focus: focus_handle(cx),
             sync_panel,
+            show_server: false,
+            server_toggle_focus: focus_handle(cx),
+            server_panel,
             document_id: Uuid::new_v4(),
             typed_revision: 0,
             device_id,
@@ -1148,11 +1164,23 @@ impl PurchaseEntryView {
         // Search results appear only after an explicit query. Bills with blank
         // invoice numbers can still be found by supplier name.
         self.refresh_saved_search(cx);
+        let has_server = self
+            .local_store
+            .as_ref()
+            .and_then(|store| store.sync_state_get("sync_server").ok().flatten())
+            .is_some_and(|value| !value.trim().is_empty());
+        if !has_server {
+            self.discover_sync_server(true, cx);
+        }
         cx.notify();
     }
 
     pub fn focus_initial(&self, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.line_form.barcode.read(cx).handle());
+        if self.show_sync {
+            self.sync_panel.focus_initial(window, cx);
+        } else {
+            window.focus(&self.line_form.barcode.read(cx).handle());
+        }
     }
 
     fn install_observers(&mut self, cx: &mut Context<Self>) {
@@ -2926,6 +2954,14 @@ impl PurchaseEntryView {
             ButtonAction::SyncSignOut => self.sync_sign_out(window, cx),
             ButtonAction::SyncRetryConflicts => self.sync_retry_conflicts(window, cx),
             ButtonAction::SyncClose => self.close_sync(window, cx),
+            ButtonAction::SyncDiscover => self.discover_sync_server(false, cx),
+            ButtonAction::ToggleServer => self.toggle_server(window, cx),
+            ButtonAction::ServerStart => self.start_server(cx),
+            ButtonAction::ServerStop => self.stop_server(cx),
+            ButtonAction::ServerAddUser => self.add_server_user(cx),
+            ButtonAction::ServerRevokeUser => self.revoke_server_user(cx),
+            ButtonAction::ServerRefresh => self.refresh_server(cx),
+            ButtonAction::ServerClose => self.close_server(window, cx),
         }
     }
 
@@ -4092,6 +4128,10 @@ impl PurchaseEntryView {
     }
 
     fn on_dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
+        if self.show_server {
+            self.close_server(window, cx);
+            return;
+        }
         if self.show_sync {
             // Escape closes the inline sync panel before any other panel or
             // confirmation, then restores the barcode working focus.

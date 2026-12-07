@@ -44,7 +44,7 @@ cargo build --release --features sync-server --bin jainam-sync-server
 cargo build --release --features sync --bin jainam-sync
 ```
 
-Devices continue working without the server. Only explicit drafts and completed purchases replicate; stale edits are rejected and kept locally. HTTP is LAN-scoped; terminate TLS externally for untrusted networks. The purchase page has a Sync panel for server URL, user, PIN and device; the PIN is never stored, and sync runs in the background. Three-way merge UI is still pending.
+The same desktop app can also host the server: the **Server** panel configures bind IP, HTTP/discovery ports and database paths, starts/stops the listener, and adds/revokes users. On startup, a client with no saved server broadcasts on UDP `8788` to find one; if none answers, the Sync panel opens for manual IP/port entry. The server inventory defaults to the host app's local database, so the host can still create and edit purchases; the host must sync to its own server to publish those changes to other counters.
 
 ## Repository privacy and releases
 

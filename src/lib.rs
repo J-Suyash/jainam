@@ -9,6 +9,7 @@ pub mod storage;
 pub mod supplier_validation;
 #[cfg(feature = "sync")]
 pub mod sync_client;
+pub mod sync_discovery;
 pub mod sync_protocol;
 #[cfg(feature = "sync-server")]
 pub mod sync_server;

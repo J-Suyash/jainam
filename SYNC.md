@@ -109,6 +109,31 @@ entry.
   and clients retain history needed for a later review UI; the conflict list
   shows the server's current revisions.
 
+## Desktop server host and discovery
+
+The same desktop application hosts the server:
+
+- **Server** in the navigation bar opens bind IP, HTTP port, discovery port,
+  server name, state DB and inventory DB settings.
+- **Start server** runs the HTTP listener and LAN discovery in the background.
+  The inventory path defaults to this app's local database, so the same page can
+  continue creating and editing purchases.
+- **Add user** and **Revoke user** manage server logins while it is running.
+  PINs are hashed by the server and cleared from the form.
+- **Stop server** stops both listeners; local data is unchanged.
+
+The host's own purchases reach other counters only after the host client syncs
+to its own server (the Server panel fills the local Sync URL; sign in and press
+Sync now). Remote operations applied by the server become visible in the host
+page after reopening/searching the bill.
+
+On startup, if no server is saved, the client broadcasts on UDP discovery port
+**8788**. A running server replies with its name and HTTP port; the Sync panel is
+opened with the address prefilled and the user continues with the PIN. If no
+server answers, the panel opens with manual IP/port entry. **Find server** reruns
+discovery at any time. A server using a non-default discovery port must be
+entered manually.
+
 ## Desktop sync panel
 
 The purchase page has a **Sync** button in the navigation bar. It opens an

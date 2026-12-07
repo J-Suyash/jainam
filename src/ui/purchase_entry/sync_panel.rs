@@ -9,6 +9,7 @@
 use super::*;
 use jainam_inventory::storage::{LocalStore, StorageError, SyncConflictRecord};
 use jainam_inventory::sync_client::{self, SyncError, SyncOutcome};
+use jainam_inventory::sync_discovery::{DEFAULT_DISCOVERY_PORT, discover_servers};
 
 const SYNC_SERVER_KEY: &str = "sync_server";
 const SYNC_LOGIN_KEY: &str = "sync_login";
@@ -98,6 +99,7 @@ pub(super) struct SyncPanelState {
     conflicts: Vec<SyncConflictRecord>,
     status: String,
     status_kind: StatusKind,
+    discovering: bool,
     busy: Option<SyncJob>,
     pending_fields: Option<SyncFieldValues>,
     state_error: Option<String>,
@@ -105,6 +107,7 @@ pub(super) struct SyncPanelState {
     now_focus: FocusHandle,
     signout_focus: FocusHandle,
     retry_focus: FocusHandle,
+    discover_focus: FocusHandle,
     close_focus: FocusHandle,
 }
 
@@ -138,6 +141,7 @@ impl SyncPanelState {
             conflicts: Vec::new(),
             status: String::new(),
             status_kind: StatusKind::Info,
+            discovering: false,
             busy: None,
             pending_fields: None,
             state_error: read_error,
@@ -145,6 +149,7 @@ impl SyncPanelState {
             now_focus: focus_handle(cx),
             signout_focus: focus_handle(cx),
             retry_focus: focus_handle(cx),
+            discover_focus: focus_handle(cx),
             close_focus: focus_handle(cx),
         };
         if let Err(error) = panel.refresh(store) {
@@ -187,8 +192,28 @@ impl SyncPanelState {
         sync_nav_subtitle(device_short, &self.cached)
     }
 
+    pub(super) fn set_server_url(
+        &self,
+        text: impl Into<SharedString>,
+        cx: &mut Context<PurchaseEntryView>,
+    ) {
+        set_text(&self.server, text, cx);
+    }
+
+    pub(super) fn focus_initial(&self, window: &mut Window, cx: &App) {
+        if self.server.read(cx).content().trim().is_empty() {
+            window.focus(&self.server.read(cx).handle());
+        } else {
+            window.focus(&self.login.read(cx).handle());
+        }
+    }
+
     fn is_busy(&self) -> bool {
         self.busy.is_some()
+    }
+
+    fn is_working(&self) -> bool {
+        self.busy.is_some() || self.discovering
     }
 }
 
@@ -206,7 +231,7 @@ impl PurchaseEntryView {
         }
 
         let has_store = self.local_store.is_some();
-        let busy = self.sync_panel.is_busy();
+        let busy = self.sync_panel.is_working();
         let interactive = has_store && !busy;
         let conflict_count = self.sync_panel.conflicts.len();
         let status_color = sync_status_color(self.sync_panel.status_kind);
@@ -330,6 +355,22 @@ impl PurchaseEntryView {
                     self.sync_panel.signout_focus.clone(),
                     ButtonAction::SyncSignOut,
                     if interactive {
+                        ButtonStyle::Secondary
+                    } else {
+                        ButtonStyle::Disabled
+                    },
+                    cx,
+                ))
+                .child(self.view_button(
+                    if self.sync_panel.discovering {
+                        "Finding server…"
+                    } else {
+                        "Find server"
+                    },
+                    Some("LAN discovery"),
+                    self.sync_panel.discover_focus.clone(),
+                    ButtonAction::SyncDiscover,
+                    if interactive && !self.sync_panel.discovering {
                         ButtonStyle::Secondary
                     } else {
                         ButtonStyle::Disabled
@@ -472,6 +513,80 @@ impl PurchaseEntryView {
         self.status_kind = StatusKind::Info;
         window.focus(&self.line_form.barcode.read(cx).handle());
         cx.notify();
+    }
+
+    pub(super) fn discover_sync_server(&mut self, auto: bool, cx: &mut Context<Self>) {
+        if self.sync_panel.is_working() {
+            return;
+        }
+        self.sync_panel.discovering = true;
+        if auto {
+            self.show_sync = true;
+        }
+        self.set_sync_status(
+            if auto {
+                "Searching the local network for a sync server…".to_string()
+            } else {
+                "Searching the local network again…".to_string()
+            },
+            StatusKind::Info,
+            cx,
+        );
+        let task = cx.background_spawn(async move {
+            discover_servers(
+                DEFAULT_DISCOVERY_PORT,
+                std::time::Duration::from_millis(1600),
+            )
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                this.sync_panel.discovering = false;
+                match result {
+                    Ok(servers) if !servers.is_empty() => {
+                        let first = servers[0].http_url();
+                        this.sync_panel.set_server_url(first.clone(), cx);
+                        let suffix = if servers.len() == 1 {
+                            String::new()
+                        } else {
+                            format!(
+                                " {} servers were found; the first was selected, or enter the intended address.",
+                                servers.len()
+                            )
+                        };
+                        this.set_sync_status(
+                            format!(
+                                "Found sync server {} at {first}.{suffix} Enter the user ID and PIN, then Sign in.",
+                                servers[0].name
+                            ),
+                            StatusKind::Info,
+                            cx,
+                        );
+                    }
+                    Ok(_) => {
+                        this.set_sync_status(
+                            format!(
+                                "No sync server answered discovery on port {DEFAULT_DISCOVERY_PORT}. Enter the server IP/port manually, then Sign in."
+                            ),
+                            StatusKind::Warning,
+                            cx,
+                        );
+                    }
+                    Err(error) => {
+                        this.set_sync_status(
+                            format!(
+                                "Server discovery failed: {error}. Enter the server IP/port manually."
+                            ),
+                            StatusKind::Warning,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub(super) fn sync_login(&mut self, _window: &mut Window, cx: &mut Context<Self>) {

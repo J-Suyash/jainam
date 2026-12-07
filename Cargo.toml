@@ -5,7 +5,7 @@ edition = "2024"
 
 [features]
 default = []
-desktop = ["dep:gpui", "sync"]
+desktop = ["dep:gpui", "sync", "sync-server"]
 sync = []
 sync-server = ["sync", "dep:base64", "dep:pbkdf2"]
 

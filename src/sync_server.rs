@@ -6,7 +6,7 @@ use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -684,6 +684,14 @@ impl SyncServer {
         self.state.revoke_user(login)
     }
 
+    pub fn user_count(&self) -> Result<i64, ServerError> {
+        self.state.counts().map(|(users, _)| users)
+    }
+
+    pub fn server_seq(&self) -> Result<i64, ServerError> {
+        self.state.counts().map(|(_, sequence)| sequence)
+    }
+
     pub fn login(&mut self, request: LoginRequest) -> Result<LoginResponse, ServerError> {
         self.state.login(&request, self.token_ttl_ms)
     }
@@ -885,7 +893,6 @@ pub fn serve(config: ServerConfig) -> Result<(), ServerError> {
 /// that bind the socket themselves.
 pub fn serve_on(listener: TcpListener, config: ServerConfig) -> Result<(), ServerError> {
     let server = Arc::new(Mutex::new(SyncServer::open(&config)?));
-    let active = Arc::new(AtomicUsize::new(0));
     let address = listener
         .local_addr()
         .map(|value| value.to_string())
@@ -895,9 +902,21 @@ pub fn serve_on(listener: TcpListener, config: ServerConfig) -> Result<(), Serve
         config.state_path.display(),
         config.inventory_path.display()
     );
-    for incoming in listener.incoming() {
-        match incoming {
-            Ok(stream) => {
+    serve_shared(listener, server, Arc::new(AtomicBool::new(false)))
+}
+
+/// Serve from an already opened core. Used by the desktop Server panel so it
+/// can manage users and stop the listener without a separate process.
+pub fn serve_shared(
+    listener: TcpListener,
+    server: Arc<Mutex<SyncServer>>,
+    stop: Arc<AtomicBool>,
+) -> Result<(), ServerError> {
+    listener.set_nonblocking(true)?;
+    let active = Arc::new(AtomicUsize::new(0));
+    while !stop.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((stream, _)) => {
                 if active.fetch_add(1, Ordering::SeqCst) >= 64 {
                     active.fetch_sub(1, Ordering::SeqCst);
                     let mut stream = stream;
@@ -923,7 +942,10 @@ pub fn serve_on(listener: TcpListener, config: ServerConfig) -> Result<(), Serve
                     }
                 });
             }
-            Err(error) => eprintln!("accept failed: {error}"),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => return Err(ServerError::Io(error)),
         }
     }
     Ok(())
@@ -1343,6 +1365,31 @@ mod expiry_tests {
                 .authenticate(&response.token, response.expires_at_ms + 1)
                 .is_err()
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[cfg(test)]
+mod shared_tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn shared_server_stops_cleanly() {
+        let root = std::path::PathBuf::from("/tmp/opencode")
+            .join(format!("jainam-sync-stop-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let config = ServerConfig::new(root.join("state.sqlite3"), root.join("inventory.sqlite3"));
+        let core = Arc::new(Mutex::new(SyncServer::open(&config).unwrap()));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            serve_shared(listener, core, thread_stop).unwrap();
+        });
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        stop.store(true, Ordering::SeqCst);
+        thread.join().unwrap();
         let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -16,6 +16,7 @@ impl PurchaseEntryView {
             .flex()
             .flex_col()
             .child(self.workspace_navigation(cx))
+            .children(self.render_server_panel(cx))
             .children(self.render_sync_panel(cx))
             .children(self.render_local_db_banner(cx))
             .child(
@@ -107,6 +108,18 @@ impl PurchaseEntryView {
                                     .child(self.sync_nav_subtitle()),
                             ),
                     )
+                    .child(self.view_button(
+                        "Server",
+                        None,
+                        self.server_toggle_focus.clone(),
+                        ButtonAction::ToggleServer,
+                        if self.show_server {
+                            ButtonStyle::Active
+                        } else {
+                            ButtonStyle::Secondary
+                        },
+                        cx,
+                    ))
                     .child(self.view_button(
                         "Sync",
                         None,
