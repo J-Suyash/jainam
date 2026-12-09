@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-alpha.8
 
 - **Bill date defaults to today:** a new bill (fresh start or **Start new bill**)
   fills the supplier bill date with the shop's local today (`dd/mm/yyyy`), so
@@ -17,6 +17,10 @@
 - **Search popup closes properly:** Escape and a click anywhere outside now
   dismiss the saved-bill search popup; clicks inside still open bills and use
   the date-range buttons as before.
+
+Validation: all isolated tests pass; Linux debug and release builds pass; the
+release binary reports version 0.1.0-alpha.8. Windows installer build is
+handled by the workflow with the matching release label.
 
 ## 0.1.0-alpha.5
 

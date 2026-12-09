@@ -1,6 +1,6 @@
 [package]
 name = "jainam-inventory"
-version = "0.1.0-alpha.5"
+version = "0.1.0-alpha.8"
 edition = "2024"
 
 [features]

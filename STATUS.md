@@ -1,6 +1,6 @@
 # Jainam Book House — status, decisions and operating notes
 
-Updated: 2026-12-06 · app version `0.1.0-alpha.5`
+Updated: 2026-12-09 · app version `0.1.0-alpha.8`
 
 This file records the current plan and the answers already given by the owner so
 work does not drift. It contains no business data.
@@ -177,7 +177,22 @@ token in the app is not acceptable.
 - [ ] Optional local Windows VM setup.
 - [ ] Full accounting, authentication, sync, printing, undo (separate phases).
 
-## Current release (v0.1.0-alpha.5)
+## Current release (v0.1.0-alpha.8)
+
+Source fixes for the owner-reported UI issues:
+
+- the bill date starts on the shop's local today for new bills;
+- typing/scanning a barcode or ISBN that matches a stored item autofills the
+  item fields immediately;
+- payment rows start empty — no automatic full-cash row is created or restored,
+  and the payment ✕ buttons work with several rows on screen;
+- the saved-bill search popup closes with Escape and on a click outside.
+
+Linux release was built and headless-checked locally. The Windows workflow is
+run manually with `publish_release` enabled; its run id and verified assets
+will be recorded after it completes.
+
+## Previous release (v0.1.0-alpha.5)
 
 Source fixes for the owner-reported UI issues:
 
