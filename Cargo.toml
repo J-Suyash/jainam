@@ -5,12 +5,24 @@ edition = "2024"
 
 [features]
 default = []
-desktop = ["dep:gpui"]
+desktop = ["dep:gpui", "sync", "sync-server"]
+sync = []
+sync-server = ["sync", "dep:base64", "dep:pbkdf2"]
 
 [[bin]]
 name = "jainam-inventory"
 path = "src/main.rs"
 required-features = ["desktop"]
+
+[[bin]]
+name = "jainam-sync"
+path = "src/bin/jainam-sync.rs"
+required-features = ["sync"]
+
+[[bin]]
+name = "jainam-sync-server"
+path = "src/bin/jainam-sync-server.rs"
+required-features = ["sync-server"]
 
 [dependencies]
 gpui = { version = "0.2.2", optional = true }
@@ -19,6 +31,9 @@ uuid = { version = "1.27.0", features = ["v4", "v5", "serde"] }
 serde_json = "1.0.154"
 serde = { version = "1.0", features = ["derive"] }
 rust_decimal = "1.43.0"
+base64 = { version = "0.22.1", optional = true }
+pbkdf2 = { version = "0.12.2", optional = true }
+sha2 = "0.10.9"
 
 [patch.crates-io]
 # GPUI 0.2.2 pulls xattr 0.2.3, which expects ENOATTR on Linux.

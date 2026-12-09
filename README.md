@@ -97,7 +97,18 @@ cargo test --lib
 
 ## Still unfinished
 
-Full double-entry accounting/opening balances, user-facing undo, multi-device sync and three-way conflict review, login, and label printing are not implemented. Supplier balances currently cover this app's completed purchases/payments only, not opening balances or a full general ledger. Payment edits in an unfinished bill remain in raw session autosave until completion; named draft save does not yet include payment preparation. Cross-device duplicate barcodes are handled by the owner. Windows packages are compile-verified, not Windows runtime-tested; GUI/input testing is manual.
+Full double-entry accounting/opening balances, user-facing undo, multi-device conflict review UI, GUI login, and label printing are not implemented. The master sync server/client foundation (PIN auth, ordered operation log, stale-branch rejection) is available behind the `sync`/`sync-server` features. Supplier balances currently cover this app's completed purchases/payments only, not opening balances or a full general ledger. Payment edits in an unfinished bill remain in raw session autosave until completion; named draft save does not yet include payment preparation. Cross-device duplicate barcodes are handled by the owner. Windows packages are compile-verified, not Windows runtime-tested; GUI/input testing is manual.
+
+## Sync server
+
+The offline-first master sync foundation is in [SYNC.md](SYNC.md). Build the server/client with:
+
+```sh
+cargo build --release --features sync-server --bin jainam-sync-server
+cargo build --release --features sync --bin jainam-sync
+```
+
+The same desktop app can also host the server: the **Server** panel configures bind IP, HTTP/discovery ports and database paths, starts/stops the listener, and adds/revokes users. On startup, a client with no saved server broadcasts on UDP `8788` to find one; if none answers, the Sync panel opens for manual IP/port entry. The server inventory defaults to the host app's local database, so the host can still create and edit purchases; the host must sync to its own server to publish those changes to other counters.
 
 ## Repository privacy and releases
 

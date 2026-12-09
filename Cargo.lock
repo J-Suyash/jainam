@@ -2871,13 +2871,16 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jainam-inventory"
-version = "0.1.0-alpha.8"
+version = "0.1.0-alpha.7"
 dependencies = [
+ "base64",
  "gpui",
+ "pbkdf2",
  "rusqlite",
  "rust_decimal",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "uuid",
 ]
 

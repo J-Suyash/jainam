@@ -15,9 +15,41 @@ impl PurchaseEntryView {
         div()
             .size_full()
             .flex()
+            .flex_row()
+            .min_h_0()
+            .children(self.render_sidebar(cx))
+            .child(
+                div()
+                    .id("workspace-main")
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(self.workspace_navigation(cx))
+                    .children(self.render_local_db_banner(cx))
+                    .child(self.render_page_content(window, cx)),
+            )
+    }
+
+    /// The main content area shows exactly one page. Purchases keeps the
+    /// scrolling workspace; Sync and Server are separate pages so their forms
+    /// never push the bill editor down.
+    fn render_page_content(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        match self.nav_page {
+            NavPage::Purchases => self.render_purchases_page(window, cx),
+            NavPage::Sync => self.render_sync_page(cx),
+            NavPage::Server => self.render_server_page(cx),
+        }
+    }
+
+    fn render_purchases_page(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
             .flex_col()
-            .child(self.workspace_navigation(cx))
-            .children(self.render_local_db_banner(cx))
             .child(
                 div()
                     .id("workspace-content-scroll")
@@ -48,6 +80,146 @@ impl PurchaseEntryView {
             .child(self.workspace_actions(cx))
     }
 
+    fn render_sync_page(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .children(self.render_sync_panel(cx))
+    }
+
+    fn render_server_page(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .children(self.render_server_panel(cx))
+    }
+
+    /// Left navigation rail. It slides in when the cursor reaches the window's
+    /// left edge (see `on_mouse_move`) or stays pinned open via the ☰ button.
+    /// It lists the pages so sync and server controls live off the workspace.
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<Div>> {
+        if !self.sidebar_open {
+            return None;
+        }
+        let server_running = self.server_panel.is_running();
+        div()
+            .id("sidebar")
+            .w(px(232.))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_2()
+            .py_3()
+            .bg(theme::sidebar())
+            .border_r_1()
+            .border_color(theme::border())
+            .child(
+                div()
+                    .px_2()
+                    .pb_1()
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::ink_muted())
+                    .child("PAGES"),
+            )
+            .child(self.sidebar_item(
+                "Purchases",
+                "Enter and search bills",
+                self.purchases_nav_focus.clone(),
+                ButtonAction::NavPurchases,
+                self.nav_page == NavPage::Purchases,
+                cx,
+            ))
+            .child(self.sidebar_item(
+                "Sync",
+                "Connect to a sync server",
+                self.sync_toggle_focus.clone(),
+                ButtonAction::ToggleSync,
+                self.nav_page == NavPage::Sync,
+                cx,
+            ))
+            .child(self.sidebar_item(
+                "Server",
+                if server_running {
+                    "Running on this device"
+                } else {
+                    "Host a sync server"
+                },
+                self.server_toggle_focus.clone(),
+                ButtonAction::ToggleServer,
+                self.nav_page == NavPage::Server,
+                cx,
+            ))
+            .into()
+    }
+
+    /// Full-width sidebar row: label plus a one-line subtitle. Clicking routes
+    /// through the same ButtonAction dispatch as every other button.
+    fn sidebar_item(
+        &self,
+        label: &'static str,
+        subtitle: &str,
+        focus: FocusHandle,
+        action: ButtonAction,
+        active: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        div()
+            .id(button_element_id(action))
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .border_1()
+            .border_color(if active {
+                theme::accent()
+            } else {
+                theme::border()
+            })
+            .bg(if active {
+                theme::accent_soft()
+            } else {
+                theme::panel()
+            })
+            .text_color(if active {
+                theme::accent()
+            } else {
+                theme::ink_soft()
+            })
+            .text_size(px(12.))
+            .font_weight(FontWeight::MEDIUM)
+            .track_focus(&focus)
+            .tab_stop(true)
+            .focus(|this| this.border_2().border_color(theme::warning()))
+            .cursor_pointer()
+            .hover(|this| this.bg(theme::accent_soft()))
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.handle_button(action, window, cx);
+            }))
+            .child(label)
+            .child(
+                div()
+                    .text_size(px(9.5))
+                    .text_color(if active {
+                        theme::accent()
+                    } else {
+                        theme::ink_muted()
+                    })
+                    .child(subtitle.to_string()),
+            )
+    }
+
     fn workspace_navigation(&self, cx: &mut Context<Self>) -> Div {
         div()
             .flex()
@@ -74,11 +246,6 @@ impl PurchaseEntryView {
                             .text_color(theme::accent())
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Purchases"),
-                    )
-                    .child(
-                        div()
-                            .text_color(theme::ink_muted())
-                            .child("Offline purchases · full accounting pending"),
                     ),
             )
             .child(
@@ -86,6 +253,22 @@ impl PurchaseEntryView {
                     .flex()
                     .items_center()
                     .gap_3()
+                    .child(self.view_button(
+                        "☰",
+                        if self.sidebar_pinned {
+                            Some("pinned")
+                        } else {
+                            None
+                        },
+                        self.sidebar_toggle_focus.clone(),
+                        ButtonAction::ToggleSidebar,
+                        if self.sidebar_pinned {
+                            ButtonStyle::Active
+                        } else {
+                            ButtonStyle::Secondary
+                        },
+                        cx,
+                    ))
                     .child(
                         div()
                             .flex()
@@ -105,12 +288,11 @@ impl PurchaseEntryView {
                             )
                             .child(
                                 div()
+                                    .max_w(px(360.))
+                                    .truncate()
                                     .text_size(px(9.5))
                                     .text_color(theme::ink_muted())
-                                    .child(format!(
-                                        "Local workspace · device {} · sync not connected",
-                                        &self.device_id.to_string()[..8]
-                                    )),
+                                    .child(self.sync_nav_subtitle()),
                             ),
                     )
                     .child(self.view_button(

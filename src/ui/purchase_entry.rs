@@ -14,9 +14,9 @@
 //! working-session authority for unfinished input.
 
 use gpui::{
-    App, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight, KeyBinding, MouseButton,
-    MouseDownEvent, Render, Rgba, ScrollHandle, ScrollWheelEvent, SharedString, Window, actions,
-    div, prelude::*, px,
+    App, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight, KeyBinding, MouseDownEvent,
+    MouseButton, MouseMoveEvent, Render, Rgba, ScrollHandle, ScrollWheelEvent, SharedString,
+    Window, actions, div, prelude::*, px,
 };
 use jainam_inventory::pricing::{
     self, BillAdjustmentInput, BillAmounts, DiscountKind, GstInput, LineAmounts, LineInput,
@@ -44,6 +44,8 @@ mod completion;
 mod date;
 mod edit;
 mod layout;
+mod server_panel;
+mod sync_panel;
 const DRAFT_KEY: &str = "active-purchase";
 const SUGGESTION_LIMIT: usize = 8;
 const DUPLICATE_CHECK_LIMIT: usize = 20;
@@ -327,6 +329,16 @@ struct Toast {
     generation: u64,
 }
 
+/// Which page the main content area shows. The sidebar navigates between the
+/// purchase workspace and the sync/server pages, so those controls stop
+/// pushing the whole workspace down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NavPage {
+    Purchases,
+    Sync,
+    Server,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ButtonStyle {
     Primary,
@@ -365,6 +377,22 @@ enum ButtonAction {
     CancelDuplicateCompletion,
     RetryDatabase,
     ToggleHistory,
+    NavPurchases,
+    ToggleSidebar,
+    ToggleSync,
+    SyncLogin,
+    SyncNow,
+    SyncSignOut,
+    SyncRetryConflicts,
+    SyncClose,
+    SyncDiscover,
+    ToggleServer,
+    ServerStart,
+    ServerStop,
+    ServerAddUser,
+    ServerRevokeUser,
+    ServerRefresh,
+    ServerClose,
     SearchApplyRange,
     SearchToday,
     SearchAllDates,
@@ -850,6 +878,12 @@ pub struct PurchaseEntryView {
     search_scroll: ScrollHandle,
     search_has_more: bool,
     search_load_scheduled: bool,
+    /// Set by the search popup's own mousedown so the root outside-click
+    /// handler can tell a click inside the popup from one outside it.
+    search_popup_clicked: bool,
+    /// Last barcode text the fast catalog autofill looked up, so repeated
+    /// observer firings do not re-query the same text.
+    barcode_autofill_query: Option<String>,
     payments: Vec<PaymentRow>,
     payments_touched: bool,
     syncing_payment_defaults: bool,
@@ -868,6 +902,21 @@ pub struct PurchaseEntryView {
     search_load_more_focus: FocusHandle,
     show_history: bool,
     history: Vec<PurchaseHistoryOperation>,
+    /// Which page fills the main content area. Sync and Server live on their
+    /// own pages instead of pushing the workspace down.
+    nav_page: NavPage,
+    /// Whether the sidebar rail is currently rendered. Hover near the left
+    /// edge opens it; moving into the content closes it unless pinned.
+    sidebar_open: bool,
+    /// Explicit pin from the sidebar toggle button. When pinned the sidebar
+    /// stays open regardless of cursor position.
+    sidebar_pinned: bool,
+    sidebar_toggle_focus: FocusHandle,
+    purchases_nav_focus: FocusHandle,
+    sync_toggle_focus: FocusHandle,
+    sync_panel: sync_panel::SyncPanelState,
+    server_toggle_focus: FocusHandle,
+    server_panel: server_panel::ServerPanelState,
     document_id: Uuid,
     typed_revision: i64,
     /// Stable per-install device identity, persisted in the raw snapshot so it is
@@ -987,12 +1036,6 @@ impl PurchaseEntryView {
             enable_numeric(numeric, cx);
         }
 
-        // The bill date starts on the shop's local today so a new bill never
-        // needs the date typed in. A missing or unreadable inventory database
-        // leaves the placeholder; completion still validates the field.
-        let today = local_store
-            .as_ref()
-            .and_then(|store| store.today_local_date().ok());
         let supplier = SupplierForm {
             invoice_number: text_input(cx, "Supplier invoice no."),
             bill_date: text_input(cx, "dd/mm/yyyy"),
@@ -1006,10 +1049,16 @@ impl PurchaseEntryView {
             email: text_input(cx, "Optional email"),
             address: text_input(cx, "Supplier address"),
         };
-        if let Some(today) = today {
-            supplier
-                .bill_date
-                .update(cx, |input, cx| input.set_content(today, cx));
+        // The invoice date defaults to the local database's today so a new bill
+        // rarely needs the field retyped; reopening a saved draft overwrites it
+        // from the stored value.
+        if let Some(today) = local_store
+            .as_ref()
+            .and_then(|store| store.today_local_date().ok())
+        {
+            supplier.bill_date.update(cx, |input, cx| {
+                input.set_content(today, cx);
+            });
         }
 
         let bill_discount_value = text_input(cx, "0");
@@ -1026,15 +1075,26 @@ impl PurchaseEntryView {
         for numeric in [&bill_discount_value, &freight, &roundoff] {
             enable_numeric(numeric, cx);
         }
-        // Payments start empty: zero paid / credit is an empty payment set and
-        // no automatic Cash row is created. The owner adds payment rows
-        // explicitly with "Add payment source".
+        // No payment row is added automatically. A new bill starts unpaid; the
+        // user adds Cash/Bank/UPI rows explicitly via "Add payment source".
 
         // Stable device identity for item-create and audit attribution. Persisted in the
         // raw snapshot; a restart never regenerates it. The display name is
         // derived from the id so re-registration is byte-identical.
         let device_id = Uuid::new_v4();
         let device_display_name = format!("Device-{}", &device_id.to_string()[..8]);
+        // Connection fields come only from device-local sync_state. A PIN is
+        // never read from or written to storage; the field starts empty.
+        let sync_panel =
+            sync_panel::SyncPanelState::new(cx, local_store.as_ref(), &device_display_name);
+        let server_panel = server_panel::ServerPanelState::new(cx, &database_path);
+        // Startup gate: with no configured sync server the app opens on the
+        // Sync page (connect + sign-in). "Close sync"/Escape returns to
+        // Purchases; a successful sign-in also lands there.
+        let has_server = local_store
+            .as_ref()
+            .and_then(|store| store.sync_state_get("sync_server").ok().flatten())
+            .is_some_and(|value| !value.trim().is_empty());
         Self {
             supplier,
             supplier_party_id: None,
@@ -1062,6 +1122,8 @@ impl PurchaseEntryView {
             search_scroll: ScrollHandle::new(),
             search_has_more: false,
             search_load_scheduled: false,
+            search_popup_clicked: false,
+            barcode_autofill_query: None,
             payments: Vec::new(),
             payments_touched: false,
             syncing_payment_defaults: false,
@@ -1080,6 +1142,19 @@ impl PurchaseEntryView {
             search_load_more_focus: focus_handle(cx),
             show_history: false,
             history: Vec::new(),
+            nav_page: if has_server {
+                NavPage::Purchases
+            } else {
+                NavPage::Sync
+            },
+            sidebar_open: false,
+            sidebar_pinned: false,
+            sidebar_toggle_focus: focus_handle(cx),
+            purchases_nav_focus: focus_handle(cx),
+            sync_toggle_focus: focus_handle(cx),
+            sync_panel,
+            server_toggle_focus: focus_handle(cx),
+            server_panel,
             document_id: Uuid::new_v4(),
             typed_revision: 0,
             device_id,
@@ -1202,6 +1277,14 @@ impl PurchaseEntryView {
         // still be found by supplier name.
         self.initialize_search_range(cx);
         self.refresh_saved_search(cx);
+        let has_server = self
+            .local_store
+            .as_ref()
+            .and_then(|store| store.sync_state_get("sync_server").ok().flatten())
+            .is_some_and(|value| !value.trim().is_empty());
+        if !has_server {
+            self.discover_sync_server(true, cx);
+        }
         cx.notify();
     }
 
@@ -1225,7 +1308,11 @@ impl PurchaseEntryView {
     }
 
     pub fn focus_initial(&self, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.line_form.barcode.read(cx).handle());
+        match self.nav_page {
+            NavPage::Sync => self.sync_panel.focus_initial(window, cx),
+            NavPage::Server => self.server_panel.focus_initial(window, cx),
+            NavPage::Purchases => window.focus(&self.line_form.barcode.read(cx).handle()),
+        }
     }
 
     fn install_observers(&mut self, cx: &mut Context<Self>) {
@@ -1285,7 +1372,8 @@ impl PurchaseEntryView {
         let barcode = self.line_form.barcode.clone();
         cx.observe(&barcode, |this, _, cx| {
             this.clear_stale_item_link_if_identifier_changed(cx);
-            this.autofill_from_barcode(cx);
+            // A stored barcode/ISBN fills the pending line immediately.
+            this.autofill_line_from_barcode(cx);
             this.autosave(cx);
             cx.notify();
         })
@@ -2242,15 +2330,16 @@ impl PurchaseEntryView {
         let Some(item) = self.item_matches.get(index).cloned() else {
             return;
         };
-        self.item_matches.clear();
-        self.item_highlight = 0;
-        self.apply_item_suggestion(&item, cx);
+        self.apply_item_suggestion(item, cx);
     }
 
-    /// Attach one catalog suggestion to the line editor: item identity, name,
-    /// barcode, HSN and group. Shared by the suggestion list and the
-    /// barcode/ISBN autofill so both paths stay identical.
-    fn apply_item_suggestion(&mut self, item: &catalog::ItemSuggestion, cx: &mut Context<Self>) {
+    /// Fill the pending line from a chosen suggestion: the catalog identity
+    /// link plus the name/barcode/HSN/group fields. Clears the suggestion list.
+    fn apply_item_suggestion(
+        &mut self,
+        item: catalog::ItemSuggestion,
+        cx: &mut Context<Self>,
+    ) {
         self.line_form.item_id = item.item_id;
         self.line_form.identity = normalize_identity(item.item_id, item.identity);
         self.line_form.linked_name = Some(item.name.clone());
@@ -2287,58 +2376,58 @@ impl PurchaseEntryView {
             .custom_group
             .update(cx, |input, cx| input.set_content(custom_group_text, cx));
 
+        self.item_matches.clear();
+        self.item_highlight = 0;
         self.autosave(cx);
         cx.notify();
     }
 
-    /// Exact barcode/ISBN lookup in the item catalog. `search_purchase_items`
-    /// is a bounded substring search, so the result is narrowed to the one item
-    /// whose stored barcode equals the entered text; `items.barcode UNIQUE`
-    /// guarantees at most one such row.
-    fn catalog_item_by_barcode(&self, raw: &str) -> Option<catalog::ItemSuggestion> {
-        let code = raw.trim();
-        if code.is_empty() {
-            return None;
-        }
-        let store = self.local_store.as_ref()?;
-        let matches = store.search_purchase_items(code, SUGGESTION_LIMIT).ok()?;
-        let suggestions: Vec<catalog::ItemSuggestion> = matches
-            .into_iter()
-            .map(|matched| catalog::ItemSuggestion {
-                item_id: Some(matched.item_id),
-                name: matched.name,
-                barcode: matched.barcode,
-                hsn: matched.hsn_code,
-                group: matched.group_name,
-                custom_group: String::new(),
-                identity: IdentityResolution::ExplicitManual,
-                from_session: false,
-            })
-            .collect();
-        catalog::exact_barcode_match(code, &suggestions)
-    }
-
-    /// When the typed or scanned barcode exactly matches a stored catalog item,
-    /// fill the item fields immediately instead of waiting for a manual
-    /// suggestion pick. A code with no stored item leaves everything untouched.
-    fn autofill_from_barcode(&mut self, cx: &mut Context<Self>) {
+    /// Fast catalog lookup on the barcode/ISBN box: when the typed text is an
+    /// exactly stored barcode, the pending line is filled from the item master
+    /// (name, group, HSN). Kept synchronous like the item-name suggestions —
+    /// one indexed SQLite read for changed text only — so a scanner burst
+    /// autofills without any visible delay.
+    fn autofill_line_from_barcode(&mut self, cx: &mut Context<Self>) {
         if self.loading_document {
             return;
         }
-        let code = self
-            .line_form
-            .barcode
-            .read(cx)
-            .content()
-            .trim()
-            .to_string();
-        if code.is_empty() || self.line_form.linked_barcode.as_deref() == Some(code.as_str()) {
+        let query = self.line_form.barcode.read(cx).content().trim().to_string();
+        if query.len() < 3
+            || self.line_form.linked_barcode.as_deref() == Some(query.as_str())
+            || self.barcode_autofill_query.as_deref() == Some(query.as_str())
+        {
             return;
         }
-        let Some(item) = self.catalog_item_by_barcode(&code) else {
+        self.barcode_autofill_query = Some(query.clone());
+        let Some(store) = self.local_store.as_ref() else {
             return;
         };
-        self.apply_item_suggestion(&item, cx);
+        let matches = match store.search_purchase_items(&query, 5) {
+            Ok(matches) => matches,
+            Err(_) => return,
+        };
+        let matched = match matches
+            .into_iter()
+            .find(|match_item| match_item.barcode.eq_ignore_ascii_case(&query))
+        {
+            Some(matched) => matched,
+            None => return,
+        };
+        let suggestion = catalog::ItemSuggestion {
+            item_id: Some(matched.item_id),
+            name: matched.name,
+            barcode: matched.barcode,
+            hsn: matched.hsn_code,
+            group: matched.group_name,
+            custom_group: String::new(),
+            identity: IdentityResolution::ExplicitManual,
+            from_session: false,
+        };
+        self.apply_item_suggestion(suggestion, cx);
+        self.status = "Barcode matched a stored item; name, group and HSN were filled from the catalog. Rate and quantity still need your entries.".to_string();
+        self.status_kind = StatusKind::Info;
+        self.autosave(cx);
+        cx.notify();
     }
 
     fn restore_from_value(&mut self, value: &Value, cx: &mut Context<Self>) {
@@ -2489,25 +2578,14 @@ impl PurchaseEntryView {
                     ));
                 }
             }
-            None => {
-                // Old snapshots without a payments key start with an empty
-                // payment set too; no automatic Cash row is created.
-            }
+            None => {}
         }
-        let default_payment_set = self.payments.len() == 1
-            && self.payments[0].method == PaymentMethod::Cash
-            && self.payments[0].auto_amount;
         self.payments_touched = value
             .get("payments_touched")
             .and_then(Value::as_bool)
-            .unwrap_or(!default_payment_set);
+            .unwrap_or(self.payments.is_empty());
         if self.completed_revision.is_some() {
             self.payments_touched = true;
-        }
-        // An old snapshot's untouched automatic Cash row is dropped: the bill
-        // starts with the same empty payment set a new bill gets now.
-        if !self.payments_touched && default_payment_set {
-            self.payments.clear();
         }
 
         self.payment_mode = PaymentMode::from_key(&str_at(&supplier, "payment_mode"));
@@ -2917,7 +2995,7 @@ impl PurchaseEntryView {
             .update(cx, |input, cx| input.set_content("0", cx));
     }
 
-    fn reset_payment_state_for_new_bill(&mut self) {
+    fn reset_payment_state_for_new_bill(&mut self, _cx: &mut Context<Self>) {
         self.payments.clear();
         self.payments_touched = false;
         self.syncing_payment_defaults = false;
@@ -2934,14 +3012,8 @@ impl PurchaseEntryView {
         if mode == self.payment_mode {
             return;
         }
-        // Switching to Credit drops a still-untouched automatic Cash row (a
-        // legacy snapshot may still carry one). Switching to Cash never re-adds
-        // a default full-cash row; an empty set means zero paid.
-        if mode == PaymentMode::Credit && !self.payments_touched {
-            if self.payments.len() == 1 && self.payments[0].auto_amount {
-                self.payments.clear();
-            }
-        }
+        // The payment set is entirely user-managed: switching modes never adds
+        // or removes rows, so an unpaid bill stays unpaid by choice.
         self.payment_mode = mode;
         self.invalidate_pending_completion();
         self.autosave(cx);
@@ -3121,6 +3193,15 @@ impl PurchaseEntryView {
         }
     }
 
+    /// Today's day-first text from the local database clock; blank when no
+    /// store is open (the dd/mm/yyyy placeholder still explains the format).
+    fn today_text(&self) -> String {
+        self.local_store
+            .as_ref()
+            .and_then(|store| store.today_local_date().ok())
+            .unwrap_or_default()
+    }
+
     fn normalize_bill_date(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         let raw = self.supplier.bill_date.read(cx).content().to_string();
         match date::normalize(&raw) {
@@ -3236,6 +3317,30 @@ impl PurchaseEntryView {
                 window.focus(&self.line_form.item_name.read(cx).handle());
                 cx.notify();
             }
+            ButtonAction::NavPurchases => {
+                self.nav_page = NavPage::Purchases;
+                window.focus(&self.line_form.barcode.read(cx).handle());
+                cx.notify();
+            }
+            ButtonAction::ToggleSidebar => {
+                self.sidebar_pinned = !self.sidebar_pinned;
+                self.sidebar_open = self.sidebar_pinned;
+                cx.notify();
+            }
+            ButtonAction::ToggleSync => self.toggle_sync(window, cx),
+            ButtonAction::SyncLogin => self.sync_login(window, cx),
+            ButtonAction::SyncNow => self.sync_now(window, cx),
+            ButtonAction::SyncSignOut => self.sync_sign_out(window, cx),
+            ButtonAction::SyncRetryConflicts => self.sync_retry_conflicts(window, cx),
+            ButtonAction::SyncClose => self.close_sync(window, cx),
+            ButtonAction::SyncDiscover => self.discover_sync_server(false, cx),
+            ButtonAction::ToggleServer => self.toggle_server(window, cx),
+            ButtonAction::ServerStart => self.start_server(cx),
+            ButtonAction::ServerStop => self.stop_server(cx),
+            ButtonAction::ServerAddUser => self.add_server_user(cx),
+            ButtonAction::ServerRevokeUser => self.revoke_server_user(cx),
+            ButtonAction::ServerRefresh => self.refresh_server(cx),
+            ButtonAction::ServerClose => self.close_server(window, cx),
         }
     }
 
@@ -3939,12 +4044,8 @@ impl PurchaseEntryView {
         self.supplier_party_id = None;
         self.supplier_linked_name = None;
         set_text(&self.supplier.invoice_number, "", cx);
-        let today = self
-            .local_store
-            .as_ref()
-            .and_then(|store| store.today_local_date().ok())
-            .unwrap_or_default();
-        set_text(&self.supplier.bill_date, today, cx);
+        // The invoice date defaults to today on every new bill.
+        set_text(&self.supplier.bill_date, self.today_text(), cx);
         set_text(&self.supplier.supplier_name, "", cx);
         set_text(&self.supplier.contact, "", cx);
         set_text(&self.supplier.gstin, "", cx);
@@ -3961,7 +4062,7 @@ impl PurchaseEntryView {
         self.item_discount_mode = DiscountMode::Percent;
         self.tax_mode = TaxMode::SgstCgst;
         self.bill_discount_mode = DiscountMode::Percent;
-        self.reset_payment_state_for_new_bill();
+        self.reset_payment_state_for_new_bill(cx);
         set_text(&self.bill_discount_value, "0", cx);
         set_text(&self.freight, "0.00", cx);
         set_text(&self.roundoff, "", cx);
@@ -4164,6 +4265,7 @@ impl PurchaseEntryView {
                 self.save_conflict = None;
                 // Refresh only the active search; no automatic recent list.
                 self.refresh_saved_search(cx);
+                let _ = self.refresh_sync_cached();
             }
             Err(error) => {
                 if let StorageError::StaleRevision {
@@ -4401,15 +4503,69 @@ impl PurchaseEntryView {
         window.focus_next();
     }
 
+    /// Slide the sidebar out when the cursor reaches the left edge and hide it
+    /// once the cursor travels into the content area. The hysteresis band past
+    /// the sidebar width keeps the rail from flickering at the boundary, and an
+    /// explicit pin (toggle button) overrides hover handling entirely.
+    /// Close the saved-bill search popup on any click that did not land inside
+    /// it. The popup container marks its own mousedown first (descendants run
+    /// before this root listener in the bubble phase), so a click on Apply, a
+    /// date field or a result row keeps the popup open.
+    fn on_global_mouse_down(
+        &mut self,
+        _: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let clicked_in_popup = self.search_popup_clicked;
+        self.search_popup_clicked = false;
+        if !clicked_in_popup && self.search_checked {
+            self.search_checked = false;
+            cx.notify();
+        }
+    }
+
+    fn on_mouse_move(&mut self, _: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        const SIDEBAR_EDGE_REVEAL_PX: f32 = 10.0;
+        const SIDEBAR_WIDTH_PX: f32 = 232.0;
+        const SIDEBAR_HYSTERESIS_PX: f32 = 36.0;
+
+        let x = f32::from(window.mouse_position().x);
+        // Open when pinned, when the cursor is at the reveal edge, or while it
+        // stays within the sidebar plus a hysteresis band past its width.
+        let open = self.sidebar_pinned
+            || x <= SIDEBAR_EDGE_REVEAL_PX
+            || (self.sidebar_open && x <= SIDEBAR_WIDTH_PX + SIDEBAR_HYSTERESIS_PX);
+        if open != self.sidebar_open {
+            self.sidebar_open = open;
+            cx.notify();
+        }
+    }
+
     fn on_focus_prev(&mut self, _: &FocusPrev, window: &mut Window, _: &mut Context<Self>) {
         window.focus_prev();
     }
 
     fn on_dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
-        if self.search_popup_visible(window, cx) {
-            window.blur();
-            self.status = "Closed the saved-bill search. No data was changed.".to_string();
+        if self.nav_page == NavPage::Server {
+            self.close_server(window, cx);
+            return;
+        }
+        if self.nav_page == NavPage::Sync {
+            // Escape closes the sync page before any other panel or
+            // confirmation, then restores the barcode working focus.
+            self.close_sync(window, cx);
+            return;
+        }
+        if self.search_checked {
+            // Escape closes the saved-bill search popup first; a second Escape
+            // falls through to the other dismissable panels.
+            self.search_checked = false;
+            self.status =
+                "Closed the saved-bill search popup. The typed search text and applied range were kept."
+                    .to_string();
             self.status_kind = StatusKind::Info;
+            window.focus(&self.line_form.barcode.read(cx).handle());
             cx.notify();
             return;
         }
@@ -4568,7 +4724,6 @@ impl PurchaseEntryView {
 impl Render for PurchaseEntryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_default_payment_amounts(cx);
-        let search_open = self.search_popup_visible(window, cx);
         div()
             .size_full()
             .relative()
@@ -4580,6 +4735,8 @@ impl Render for PurchaseEntryView {
             .on_action(cx.listener(Self::on_focus_next))
             .on_action(cx.listener(Self::on_focus_prev))
             .on_action(cx.listener(Self::on_dismiss))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_global_mouse_down))
             .on_action(cx.listener(Self::on_next_field))
             .on_action(cx.listener(Self::on_add_item))
             .on_action(cx.listener(Self::on_focus_search))
@@ -4587,25 +4744,6 @@ impl Render for PurchaseEntryView {
             .on_action(cx.listener(Self::on_suggestion_prev))
             .on_action(cx.listener(Self::on_suggestion_next))
             .child(self.render_workspace(window, cx))
-            // Invisible full-window layer painted while the saved-bill search
-            // popup is open, below the popup itself: a mouse-down anywhere
-            // outside the popup blurs the search focus and closes it. The
-            // layer does not occlude, so clicks still reach the controls under
-            // it; only the popup (which occludes) is exempt.
-            .children(search_open.then(|| {
-                div()
-                    .absolute()
-                    .inset_0()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                            if this.search_popup_visible(window, cx) {
-                                window.blur();
-                                cx.notify();
-                            }
-                        }),
-                    )
-            }))
             .children(self.render_toast())
     }
 }
@@ -4773,6 +4911,12 @@ impl PurchaseEntryView {
                 .flex_col()
                 .gap_1()
                 .p_2()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseDownEvent, _, _| {
+                        this.search_popup_clicked = true;
+                    }),
+                )
                 .child(range_row)
                 .child(body)
                 .children(self.search_has_more.then(|| {
@@ -5116,9 +5260,10 @@ impl PurchaseEntryView {
         action: ButtonAction,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
-        // Every icon button needs its own element id: several payment rows
-        // render at once, and shared stateful ids break their click targets.
-        let id = button_element_id(action);
+        let id = match action {
+            ButtonAction::RemoveLine(seq) => SharedString::from(format!("remove-line-{seq}")),
+            _ => SharedString::from("icon-button"),
+        };
         div()
             .id(id)
             .flex()

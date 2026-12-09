@@ -1,26 +1,49 @@
 # Changelog
 
-## 0.1.0-alpha.8
+## 0.1.0-alpha.8 (master-slave-sync merged)
 
-- **Bill date defaults to today:** a new bill (fresh start or **Start new bill**)
-  fills the supplier bill date with the shop's local today (`dd/mm/yyyy`), so
-  the date no longer has to be typed. Reopened bills keep their stored date.
-- **Barcode / ISBN autofill:** typing or scanning a barcode that exactly matches
-  a stored catalog item immediately fills the item name, barcode, HSN and group
-  on the line editor. Unknown codes leave everything untouched.
-- **No automatic Cash payment row:** payment rows now start empty (zero paid /
-  credit). The untouched default Cash row is no longer re-created on a new bill,
-  a mode switch or reopening a draft, and old sessions' untouched auto row is
-  dropped once. Add rows explicitly with **Add payment source**.
+- **Offline sync and embedded server (from the sync line):** background sync
+  client with a connect/sign-in screen, an embedded sync server with LAN
+  discovery, and dedicated Sync and Server pages reached from a collapsible
+  left sidebar (edge-reveal or ☰ pin). Inventory schema moves to version 5;
+  databases from older builds migrate in place.
+- **Invoice date defaults to today:** a new bill opens with the bill date set
+  to the local database's today (dd/mm/yyyy); every new bill resets it.
+- **Barcode/ISBN autofill:** typing or scanning a stored barcode/ISBN into the
+  barcode field queries the item master immediately and fills the pending
+  line's name, group and HSN. Rate and quantity are never guessed.
+- **No automatic cash payment:** new bills start with an empty payment set.
+  Rows are added only via "Add payment source" and can all be removed; an
+  empty set is treated as an unpaid bill.
+- **Search popup dismissal:** the saved-bill search popup closes on Escape and
+  on any click outside it. Clicks inside the popup (date fields, Apply/Today/
+  All dates, result rows) keep it open.
 - **Payment row remove fixed:** every payment ✕ button now has its own element
   id, so removing a row works even with several payment rows on screen.
-- **Search popup closes properly:** Escape and a click anywhere outside now
-  dismiss the saved-bill search popup; clicks inside still open bills and use
-  the date-range buttons as before.
 
-Validation: all isolated tests pass; Linux debug and release builds pass; the
-release binary reports version 0.1.0-alpha.8. Windows installer build is
-handled by the workflow with the matching release label.
+Validation: all isolated tests pass (purchase, storage, printing and the new
+sync suites); Linux debug and release builds pass; the release binary reports
+version 0.1.0-alpha.8. Windows installer build is handled by the workflow with
+the matching release label.
+
+## 0.1.0-alpha.7 (master-slave-sync)
+
+- **Connect/sign-in screen:** with no configured sync server the app opens on
+  the Sync page (server URL discovery, sign-in, device name) instead of the
+  workspace. Escape or "Close sync" returns to Purchases, and a successful
+  sign-in lands there automatically.
+- **Left sidebar navigation:** a collapsible rail on the left lists the pages
+  (Purchases, Sync, Server). It slides out when the cursor reaches the window's
+  left edge and hides once the cursor moves into the content; the ☰ button in
+  the top bar pins it open. Clicking ☰ again hides it until the edge is
+  hovered again.
+- **Sync and Server are separate pages:** the sync login/server forms and the
+  embedded server controls (start/stop, add/revoke user) no longer push the
+  purchase workspace down. They fill the main area on their own page, reached
+  from the sidebar; Escape or the page's close button returns to Purchases.
+- **Quieter auto-discovery:** automatic server discovery on first focus no
+  longer opens the sync page; the result appears in the top-bar subtitle.
+>>>>>>> feature/master-slave-sync
 
 ## 0.1.0-alpha.5
 

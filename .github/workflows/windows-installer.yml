@@ -51,6 +51,12 @@ jobs:
         shell: pwsh
         run: cargo build --release --features desktop --bin jainam-inventory
 
+      - name: Build sync command-line tools
+        shell: pwsh
+        run: |
+          cargo build --release --features sync --bin jainam-sync
+          cargo build --release --features sync-server --bin jainam-sync-server
+
       - name: Headless database creation and migration check
         shell: pwsh
         run: |
@@ -154,12 +160,16 @@ jobs:
           $portable = Join-Path $env:RUNNER_TEMP "portable"
           New-Item -ItemType Directory -Force $portable | Out-Null
           Copy-Item "target\release\jainam-inventory.exe" $portable
+          Copy-Item "target\release\jainam-sync.exe" $portable
+          Copy-Item "target\release\jainam-sync-server.exe" $portable
           Copy-Item (Join-Path $env:STAGE "README-FIRST.txt") $portable
           Copy-Item "scripts\windows\ATTRIBUTION.txt" $portable
 
           Compress-Archive -Path (Join-Path $portable "*") -DestinationPath "$out\jainam-book-house-portable-$version.zip" -Force
           Copy-Item $env:INSTALLER "$out\jainam-book-house-setup-$version.exe"
           Copy-Item "target\release\jainam-inventory.exe" "$out\jainam-inventory-$version.exe"
+          Copy-Item "target\release\jainam-sync.exe" "$out\jainam-sync-$version.exe"
+          Copy-Item "target\release\jainam-sync-server.exe" "$out\jainam-sync-server-$version.exe"
 
           Get-ChildItem $out -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | ForEach-Object {
             $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()

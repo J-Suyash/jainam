@@ -437,7 +437,7 @@ fn v3_draft_migrates_to_v4_without_replacing_catalog() {
     .unwrap();
     drop(raw);
     let store = LocalStore::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 4);
+    assert_eq!(store.schema_version().unwrap(), 5);
     assert_eq!(
         store.search_purchase_parties("Kept", 10).unwrap()[0].party_id,
         id
