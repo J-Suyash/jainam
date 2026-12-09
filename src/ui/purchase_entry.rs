@@ -2406,22 +2406,21 @@ impl PurchaseEntryView {
             Ok(matches) => matches,
             Err(_) => return,
         };
-        let matched = match matches
+        let suggestions: Vec<catalog::ItemSuggestion> = matches
             .into_iter()
-            .find(|match_item| match_item.barcode.eq_ignore_ascii_case(&query))
-        {
-            Some(matched) => matched,
-            None => return,
-        };
-        let suggestion = catalog::ItemSuggestion {
-            item_id: Some(matched.item_id),
-            name: matched.name,
-            barcode: matched.barcode,
-            hsn: matched.hsn_code,
-            group: matched.group_name,
-            custom_group: String::new(),
-            identity: IdentityResolution::ExplicitManual,
-            from_session: false,
+            .map(|matched| catalog::ItemSuggestion {
+                item_id: Some(matched.item_id),
+                name: matched.name,
+                barcode: matched.barcode,
+                hsn: matched.hsn_code,
+                group: matched.group_name,
+                custom_group: String::new(),
+                identity: IdentityResolution::ExplicitManual,
+                from_session: false,
+            })
+            .collect();
+        let Some(suggestion) = catalog::exact_barcode_match(&query, &suggestions) else {
+            return;
         };
         self.apply_item_suggestion(suggestion, cx);
         self.status = "Barcode matched a stored item; name, group and HSN were filled from the catalog. Rate and quantity still need your entries.".to_string();
@@ -2611,11 +2610,17 @@ impl PurchaseEntryView {
             str_at(&supplier, "invoice_number"),
             cx,
         );
-        set_text(
-            &self.supplier.bill_date,
-            date::display_for_raw(&str_at(&supplier, "bill_date")),
-            cx,
-        );
+        // A blank stored date means "nothing typed yet", so the today default
+        // set for a new bill is kept instead of being overwritten with empty
+        // text. A stored date (including a legacy ISO string) displays as-is.
+        let stored_bill_date = str_at(&supplier, "bill_date");
+        if !stored_bill_date.trim().is_empty() {
+            set_text(
+                &self.supplier.bill_date,
+                date::display_for_raw(&stored_bill_date),
+                cx,
+            );
+        }
         let supplier_name = str_at(&supplier, "supplier_name");
         self.supplier_linked_name = self
             .supplier_party_id
@@ -5260,10 +5265,9 @@ impl PurchaseEntryView {
         action: ButtonAction,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
-        let id = match action {
-            ButtonAction::RemoveLine(seq) => SharedString::from(format!("remove-line-{seq}")),
-            _ => SharedString::from("icon-button"),
-        };
+        // Every icon button needs its own element id: several payment rows
+        // render at once, and shared stateful ids break their click targets.
+        let id = button_element_id(action);
         div()
             .id(id)
             .flex()
