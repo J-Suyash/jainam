@@ -274,18 +274,7 @@ impl PurchaseEntryView {
                             .flex_1()
                             .min_w_0()
                             .child(self.search.clone())
-                            .children(
-                                (self.search.read(cx).handle().is_focused(window)
-                                    || self.search_from.read(cx).handle().is_focused(window)
-                                    || self.search_to.read(cx).handle().is_focused(window)
-                                    || self.search_apply_focus.is_focused(window)
-                                    || self.search_today_focus.is_focused(window)
-                                    || self.search_all_dates_focus.is_focused(window)
-                                    || self.search_load_more_focus.is_focused(window)
-                                    || self
-                                        .result_focuses
-                                        .iter()
-                                        .any(|handle| handle.is_focused(window)))
+                            .children(self.search_popup_visible(window, cx)
                                 .then(|| self.render_search_results(cx))
                                 .flatten()
                                 .map(search_popup),
@@ -298,6 +287,25 @@ impl PurchaseEntryView {
                             .child("Ctrl F"),
                     ),
             )
+    }
+
+    /// `true` while the saved-bill search popup should be visible: the search
+    /// field, a range filter, a popup button, or any result row has focus.
+    /// Shared by the popup renderer, the Escape handler, and the outside-click
+    /// dismissal so all three agree on when the popup is open.
+    pub(super) fn search_popup_visible(&self, window: &Window, cx: &App) -> bool {
+        self.search_checked
+            && (self.search.read(cx).handle().is_focused(window)
+                || self.search_from.read(cx).handle().is_focused(window)
+                || self.search_to.read(cx).handle().is_focused(window)
+                || self.search_apply_focus.is_focused(window)
+                || self.search_today_focus.is_focused(window)
+                || self.search_all_dates_focus.is_focused(window)
+                || self.search_load_more_focus.is_focused(window)
+                || self
+                    .result_focuses
+                    .iter()
+                    .any(|handle| handle.is_focused(window)))
     }
 
     fn workspace_supplier(&self, window: &Window, cx: &mut Context<Self>) -> Div {

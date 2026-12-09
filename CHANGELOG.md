@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+- **Bill date defaults to today:** a new bill (fresh start or **Start new bill**)
+  fills the supplier bill date with the shop's local today (`dd/mm/yyyy`), so
+  the date no longer has to be typed. Reopened bills keep their stored date.
+- **Barcode / ISBN autofill:** typing or scanning a barcode that exactly matches
+  a stored catalog item immediately fills the item name, barcode, HSN and group
+  on the line editor. Unknown codes leave everything untouched.
+- **No automatic Cash payment row:** payment rows now start empty (zero paid /
+  credit). The untouched default Cash row is no longer re-created on a new bill,
+  a mode switch or reopening a draft, and old sessions' untouched auto row is
+  dropped once. Add rows explicitly with **Add payment source**.
+- **Payment row remove fixed:** every payment ✕ button now has its own element
+  id, so removing a row works even with several payment rows on screen.
+- **Search popup closes properly:** Escape and a click anywhere outside now
+  dismiss the saved-bill search popup; clicks inside still open bills and use
+  the date-range buttons as before.
+
 ## 0.1.0-alpha.5
 
 - **Fixed toggle reversion:** focused buttons now rely on GPUI's single

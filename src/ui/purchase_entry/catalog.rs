@@ -144,6 +144,21 @@ pub fn filter_items(query: &str, items: &[ItemSuggestion]) -> Vec<ItemSuggestion
         .collect()
 }
 
+/// The one suggestion whose stored barcode equals `code` exactly (trimmed,
+/// ASCII-case-insensitive). The catalog search is a bounded substring query, so
+/// the barcode autofill narrows its result to an exact identity before filling
+/// any fields; a code with no exact stored item matches nothing.
+pub fn exact_barcode_match(code: &str, items: &[ItemSuggestion]) -> Option<ItemSuggestion> {
+    let code = code.trim();
+    if code.is_empty() {
+        return None;
+    }
+    items
+        .iter()
+        .find(|item| item.barcode.trim().eq_ignore_ascii_case(code))
+        .cloned()
+}
+
 /// Build session-row suggestions from already-added lines.
 ///
 /// A row that already carries a catalog item id keeps that id and its identity;
@@ -353,5 +368,30 @@ mod tests {
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].name, "Notebook");
         assert_eq!(kept[0].barcode, "A002");
+    }
+
+    #[test]
+    fn exact_barcode_match_requires_the_full_stored_code() {
+        let items = vec![item("Notebook", "J100001", "Books"), item("Pen", "", "Stationery")];
+
+        assert_eq!(
+            exact_barcode_match("J100001", &items).map(|found| found.name),
+            Some("Notebook".to_string())
+        );
+        assert_eq!(
+            exact_barcode_match(" j100001 ", &items).map(|found| found.name),
+            Some("Notebook".to_string()),
+            "scanned codes may arrive with padding and mixed case"
+        );
+        assert!(
+            exact_barcode_match("J1000", &items).is_none(),
+            "a prefix of the stored code must not autofill"
+        );
+        assert!(
+            exact_barcode_match("J100002", &items).is_none(),
+            "an unknown code must not autofill"
+        );
+        assert!(exact_barcode_match("", &items).is_none());
+        assert!(exact_barcode_match("   ", &items).is_none());
     }
 }

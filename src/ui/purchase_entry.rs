@@ -14,8 +14,9 @@
 //! working-session authority for unfinished input.
 
 use gpui::{
-    App, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight, KeyBinding, Render, Rgba,
-    ScrollHandle, ScrollWheelEvent, SharedString, Window, actions, div, prelude::*, px,
+    App, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight, KeyBinding, MouseButton,
+    MouseDownEvent, Render, Rgba, ScrollHandle, ScrollWheelEvent, SharedString, Window, actions,
+    div, prelude::*, px,
 };
 use jainam_inventory::pricing::{
     self, BillAdjustmentInput, BillAmounts, DiscountKind, GstInput, LineAmounts, LineInput,
@@ -986,6 +987,12 @@ impl PurchaseEntryView {
             enable_numeric(numeric, cx);
         }
 
+        // The bill date starts on the shop's local today so a new bill never
+        // needs the date typed in. A missing or unreadable inventory database
+        // leaves the placeholder; completion still validates the field.
+        let today = local_store
+            .as_ref()
+            .and_then(|store| store.today_local_date().ok());
         let supplier = SupplierForm {
             invoice_number: text_input(cx, "Supplier invoice no."),
             bill_date: text_input(cx, "dd/mm/yyyy"),
@@ -999,6 +1006,11 @@ impl PurchaseEntryView {
             email: text_input(cx, "Optional email"),
             address: text_input(cx, "Supplier address"),
         };
+        if let Some(today) = today {
+            supplier
+                .bill_date
+                .update(cx, |input, cx| input.set_content(today, cx));
+        }
 
         let bill_discount_value = text_input(cx, "0");
         bill_discount_value.update(cx, |input, cx| input.set_content("0", cx));
@@ -1014,7 +1026,9 @@ impl PurchaseEntryView {
         for numeric in [&bill_discount_value, &freight, &roundoff] {
             enable_numeric(numeric, cx);
         }
-        let initial_payment = new_payment_row(PaymentMethod::Cash, "", "", true, cx);
+        // Payments start empty: zero paid / credit is an empty payment set and
+        // no automatic Cash row is created. The owner adds payment rows
+        // explicitly with "Add payment source".
 
         // Stable device identity for item-create and audit attribution. Persisted in the
         // raw snapshot; a restart never regenerates it. The display name is
@@ -1048,7 +1062,7 @@ impl PurchaseEntryView {
             search_scroll: ScrollHandle::new(),
             search_has_more: false,
             search_load_scheduled: false,
-            payments: vec![initial_payment],
+            payments: Vec::new(),
             payments_touched: false,
             syncing_payment_defaults: false,
             completed_revision: None,
@@ -1271,6 +1285,7 @@ impl PurchaseEntryView {
         let barcode = self.line_form.barcode.clone();
         cx.observe(&barcode, |this, _, cx| {
             this.clear_stale_item_link_if_identifier_changed(cx);
+            this.autofill_from_barcode(cx);
             this.autosave(cx);
             cx.notify();
         })
@@ -2227,6 +2242,15 @@ impl PurchaseEntryView {
         let Some(item) = self.item_matches.get(index).cloned() else {
             return;
         };
+        self.item_matches.clear();
+        self.item_highlight = 0;
+        self.apply_item_suggestion(&item, cx);
+    }
+
+    /// Attach one catalog suggestion to the line editor: item identity, name,
+    /// barcode, HSN and group. Shared by the suggestion list and the
+    /// barcode/ISBN autofill so both paths stay identical.
+    fn apply_item_suggestion(&mut self, item: &catalog::ItemSuggestion, cx: &mut Context<Self>) {
         self.line_form.item_id = item.item_id;
         self.line_form.identity = normalize_identity(item.item_id, item.identity);
         self.line_form.linked_name = Some(item.name.clone());
@@ -2263,10 +2287,58 @@ impl PurchaseEntryView {
             .custom_group
             .update(cx, |input, cx| input.set_content(custom_group_text, cx));
 
-        self.item_matches.clear();
-        self.item_highlight = 0;
         self.autosave(cx);
         cx.notify();
+    }
+
+    /// Exact barcode/ISBN lookup in the item catalog. `search_purchase_items`
+    /// is a bounded substring search, so the result is narrowed to the one item
+    /// whose stored barcode equals the entered text; `items.barcode UNIQUE`
+    /// guarantees at most one such row.
+    fn catalog_item_by_barcode(&self, raw: &str) -> Option<catalog::ItemSuggestion> {
+        let code = raw.trim();
+        if code.is_empty() {
+            return None;
+        }
+        let store = self.local_store.as_ref()?;
+        let matches = store.search_purchase_items(code, SUGGESTION_LIMIT).ok()?;
+        let suggestions: Vec<catalog::ItemSuggestion> = matches
+            .into_iter()
+            .map(|matched| catalog::ItemSuggestion {
+                item_id: Some(matched.item_id),
+                name: matched.name,
+                barcode: matched.barcode,
+                hsn: matched.hsn_code,
+                group: matched.group_name,
+                custom_group: String::new(),
+                identity: IdentityResolution::ExplicitManual,
+                from_session: false,
+            })
+            .collect();
+        catalog::exact_barcode_match(code, &suggestions)
+    }
+
+    /// When the typed or scanned barcode exactly matches a stored catalog item,
+    /// fill the item fields immediately instead of waiting for a manual
+    /// suggestion pick. A code with no stored item leaves everything untouched.
+    fn autofill_from_barcode(&mut self, cx: &mut Context<Self>) {
+        if self.loading_document {
+            return;
+        }
+        let code = self
+            .line_form
+            .barcode
+            .read(cx)
+            .content()
+            .trim()
+            .to_string();
+        if code.is_empty() || self.line_form.linked_barcode.as_deref() == Some(code.as_str()) {
+            return;
+        }
+        let Some(item) = self.catalog_item_by_barcode(&code) else {
+            return;
+        };
+        self.apply_item_suggestion(&item, cx);
     }
 
     fn restore_from_value(&mut self, value: &Value, cx: &mut Context<Self>) {
@@ -2418,12 +2490,8 @@ impl PurchaseEntryView {
                 }
             }
             None => {
-                if PaymentMode::from_key(&str_at(&supplier, "payment_mode")) == PaymentMode::Cash
-                    && self.completed_revision.is_none()
-                {
-                    let row = new_payment_row(PaymentMethod::Cash, "", "", true, cx);
-                    self.payments.push(row);
-                }
+                // Old snapshots without a payments key start with an empty
+                // payment set too; no automatic Cash row is created.
             }
         }
         let default_payment_set = self.payments.len() == 1
@@ -2435,6 +2503,11 @@ impl PurchaseEntryView {
             .unwrap_or(!default_payment_set);
         if self.completed_revision.is_some() {
             self.payments_touched = true;
+        }
+        // An old snapshot's untouched automatic Cash row is dropped: the bill
+        // starts with the same empty payment set a new bill gets now.
+        if !self.payments_touched && default_payment_set {
+            self.payments.clear();
         }
 
         self.payment_mode = PaymentMode::from_key(&str_at(&supplier, "payment_mode"));
@@ -2844,7 +2917,7 @@ impl PurchaseEntryView {
             .update(cx, |input, cx| input.set_content("0", cx));
     }
 
-    fn reset_payment_state_for_new_bill(&mut self, cx: &mut Context<Self>) {
+    fn reset_payment_state_for_new_bill(&mut self) {
         self.payments.clear();
         self.payments_touched = false;
         self.syncing_payment_defaults = false;
@@ -2855,30 +2928,19 @@ impl PurchaseEntryView {
         self.frozen_calculation = None;
         self.frozen_pricing_fingerprint = None;
         self.history.clear();
-        self.push_default_cash_payment(cx);
-    }
-
-    fn push_default_cash_payment(&mut self, cx: &mut Context<Self>) {
-        let row = new_payment_row(PaymentMethod::Cash, "", "", true, cx);
-        let payment_id = row.payment_id;
-        self.payments.push(row);
-        self.observe_payment_row(payment_id, cx);
     }
 
     fn set_payment_mode(&mut self, mode: PaymentMode, cx: &mut Context<Self>) {
         if mode == self.payment_mode {
             return;
         }
-        // Credit starts with the untouched automatic cash row removed (zero
-        // paid). Once the user has edited the payment set, never re-add a
-        // default full-cash row on a mode switch.
+        // Switching to Credit drops a still-untouched automatic Cash row (a
+        // legacy snapshot may still carry one). Switching to Cash never re-adds
+        // a default full-cash row; an empty set means zero paid.
         if mode == PaymentMode::Credit && !self.payments_touched {
             if self.payments.len() == 1 && self.payments[0].auto_amount {
                 self.payments.clear();
             }
-        }
-        if mode == PaymentMode::Cash && self.payments.is_empty() && !self.payments_touched {
-            self.push_default_cash_payment(cx);
         }
         self.payment_mode = mode;
         self.invalidate_pending_completion();
@@ -3877,7 +3939,12 @@ impl PurchaseEntryView {
         self.supplier_party_id = None;
         self.supplier_linked_name = None;
         set_text(&self.supplier.invoice_number, "", cx);
-        set_text(&self.supplier.bill_date, "", cx);
+        let today = self
+            .local_store
+            .as_ref()
+            .and_then(|store| store.today_local_date().ok())
+            .unwrap_or_default();
+        set_text(&self.supplier.bill_date, today, cx);
         set_text(&self.supplier.supplier_name, "", cx);
         set_text(&self.supplier.contact, "", cx);
         set_text(&self.supplier.gstin, "", cx);
@@ -3894,7 +3961,7 @@ impl PurchaseEntryView {
         self.item_discount_mode = DiscountMode::Percent;
         self.tax_mode = TaxMode::SgstCgst;
         self.bill_discount_mode = DiscountMode::Percent;
-        self.reset_payment_state_for_new_bill(cx);
+        self.reset_payment_state_for_new_bill();
         set_text(&self.bill_discount_value, "0", cx);
         set_text(&self.freight, "0.00", cx);
         set_text(&self.roundoff, "", cx);
@@ -4338,7 +4405,14 @@ impl PurchaseEntryView {
         window.focus_prev();
     }
 
-    fn on_dismiss(&mut self, _: &Dismiss, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search_popup_visible(window, cx) {
+            window.blur();
+            self.status = "Closed the saved-bill search. No data was changed.".to_string();
+            self.status_kind = StatusKind::Info;
+            cx.notify();
+            return;
+        }
         if self.pending_duplicate_complete.is_some() {
             self.pending_duplicate_complete = None;
             self.status = "Cancelled duplicate-invoice completion; no effects applied.".into();
@@ -4494,6 +4568,7 @@ impl PurchaseEntryView {
 impl Render for PurchaseEntryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_default_payment_amounts(cx);
+        let search_open = self.search_popup_visible(window, cx);
         div()
             .size_full()
             .relative()
@@ -4512,6 +4587,25 @@ impl Render for PurchaseEntryView {
             .on_action(cx.listener(Self::on_suggestion_prev))
             .on_action(cx.listener(Self::on_suggestion_next))
             .child(self.render_workspace(window, cx))
+            // Invisible full-window layer painted while the saved-bill search
+            // popup is open, below the popup itself: a mouse-down anywhere
+            // outside the popup blurs the search focus and closes it. The
+            // layer does not occlude, so clicks still reach the controls under
+            // it; only the popup (which occludes) is exempt.
+            .children(search_open.then(|| {
+                div()
+                    .absolute()
+                    .inset_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                            if this.search_popup_visible(window, cx) {
+                                window.blur();
+                                cx.notify();
+                            }
+                        }),
+                    )
+            }))
             .children(self.render_toast())
     }
 }
@@ -5022,10 +5116,9 @@ impl PurchaseEntryView {
         action: ButtonAction,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
-        let id = match action {
-            ButtonAction::RemoveLine(seq) => SharedString::from(format!("remove-line-{seq}")),
-            _ => SharedString::from("icon-button"),
-        };
+        // Every icon button needs its own element id: several payment rows
+        // render at once, and shared stateful ids break their click targets.
+        let id = button_element_id(action);
         div()
             .id(id)
             .flex()

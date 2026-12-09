@@ -272,10 +272,8 @@ impl PurchaseEntryView {
                 self.frozen_completion = None;
                 self.frozen_calculation = None;
                 self.frozen_pricing_fingerprint = None;
-                if self.payments.is_empty() && self.payment_mode == PaymentMode::Cash {
-                    self.payments_touched = false;
-                    self.push_default_cash_payment(cx);
-                }
+                // No completion record: the payments stay exactly as they are
+                // (empty means zero paid). No automatic Cash row is re-added.
             }
             Some(Err(error)) => {
                 self.save_conflict = Some(SaveConflict {
