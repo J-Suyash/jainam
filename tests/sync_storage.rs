@@ -979,6 +979,279 @@ fn applied_sale_completion_matches_facts_and_replay_is_noop() {
 }
 
 #[test]
+fn applied_sale_completed_edit_reverses_only_the_remote_delta_and_replay_is_noop() {
+    let source_db = TempDb::new("sale-edit-source");
+    let target_db = TempDb::new("sale-edit-target");
+    let mut source = source_db.open();
+    let mut target = target_db.open();
+    let (user, device) = register(&mut source);
+    register_ids(&mut target, user, device);
+    let wire_origin = origin(user, device);
+    let item_id = Uuid::new_v4();
+    import_item(&mut source, item_id, "BC-1");
+
+    // Completion 1: qty 2 -> stock -2, auto number "1".
+    let document_id = Uuid::new_v4();
+    let first = source
+        .complete_sale_bill(sale_complete_request(
+            Uuid::new_v4(),
+            sale_capture(document_id, Some(item_id), None, ""),
+            user,
+            device,
+        ))
+        .unwrap();
+    assert_eq!(first.sale_number, "1");
+    assert_eq!(source.item_stock_quantity(item_id).unwrap(), "-2");
+
+    // Draft edit after completion: qty 5 (a plain document-edit operation).
+    let edit_command = Uuid::new_v4();
+    let mut edited = sale_capture(document_id, Some(item_id), None, "1");
+    edited.lines[0].quantity = "5".into();
+    source
+        .save_sale_capture(SaveSaleCapture {
+            command_id: edit_command,
+            expected_revision: 1,
+            capture: edited.clone(),
+            attribution: attribution(user, device),
+        })
+        .unwrap();
+    assert_eq!(
+        source.item_stock_quantity(item_id).unwrap(),
+        "-2",
+        "draft edits never touch stock"
+    );
+
+    // Re-completion (revision 3) is a completed edit: only the difference
+    // from the last completed revision is posted.
+    let edit_completion = Uuid::new_v4();
+    let mut completion = sale_complete_request(edit_completion, edited, user, device);
+    completion.expected_revision = 2;
+    completion.expected_completed_revision = 1;
+    source.complete_sale_bill(completion).unwrap();
+    assert_eq!(source.item_stock_quantity(item_id).unwrap(), "-5");
+
+    // The queue carries the create/complete, the draft edit, then the
+    // completed edit with its base completed revision hash.
+    let pending = source.pending_sync_operations(200).unwrap();
+    assert_eq!(
+        pending
+            .iter()
+            .map(|row| row.kind.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            KIND_SALE_COMPLETE,
+            KIND_SALE_DOCUMENT_EDIT,
+            KIND_SALE_COMPLETED_EDIT
+        ]
+    );
+    let completed_edit = pending
+        .iter()
+        .find(|row| row.kind == KIND_SALE_COMPLETED_EDIT)
+        .expect("completed edit queued")
+        .clone();
+    assert_eq!(completed_edit.op_id, edit_completion);
+    assert!(
+        completed_edit.base_completed_hash.is_some(),
+        "a completed edit carries the base completed revision hash"
+    );
+
+    // Apply all three operations on the replica in queue order.
+    for row in &pending {
+        target
+            .apply_sync_operation(&op_from_pending(row), &wire_origin)
+            .unwrap();
+    }
+
+    // The replica ends with the origin's stock, not a double-applied sale.
+    assert_eq!(target.item_stock_quantity(item_id).unwrap(), "-5");
+    assert_eq!(
+        target.item_stock_quantity(item_id).unwrap(),
+        source.item_stock_quantity(item_id).unwrap()
+    );
+    // Remote reversal delta: revision 1 posted -2, revision 3 posted only -3.
+    let movements: Vec<(i64, String)> = target_db
+        .raw()
+        .prepare(
+            "SELECT revision, quantity_delta FROM sale_stock_movements
+             WHERE document_id = ?1 ORDER BY revision",
+        )
+        .unwrap()
+        .query_map([document_id.to_string()], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(movements, vec![(1, "-2".to_owned()), (3, "-3".to_owned())]);
+
+    // Frozen completion state and revision chain match the origin.
+    let source_state = source
+        .load_sale_completion_state(document_id)
+        .unwrap()
+        .unwrap();
+    let target_state = target
+        .load_sale_completion_state(document_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(target_state.completed_revision, 3);
+    assert_eq!(
+        source_state.completed_revision,
+        target_state.completed_revision
+    );
+    assert_eq!(source_state.total, target_state.total);
+    assert_eq!(source_state.snapshot, target_state.snapshot);
+    let replicated = target.load_sale_document(document_id).unwrap().unwrap();
+    assert_eq!(replicated.document.revision, 3);
+    assert_eq!(replicated.document.capture.sale_number, "1");
+
+    // Replay of the completed edit is a no-op.
+    target
+        .apply_sync_operation(&op_from_pending(&completed_edit), &wire_origin)
+        .unwrap();
+    assert_eq!(target.item_stock_quantity(item_id).unwrap(), "-5");
+    assert_eq!(
+        scalar_i64(
+            &target_db.raw(),
+            "SELECT COUNT(*) FROM sale_stock_movements",
+        ),
+        2
+    );
+}
+
+#[test]
+fn duplicate_sale_number_apply_is_recorded_as_a_conflict_and_keeps_both_sales() {
+    let source_db = TempDb::new("sale-duplicate-source");
+    let target_db = TempDb::new("sale-duplicate-target");
+    let mut source = source_db.open();
+    let mut target = target_db.open();
+    let (user, device) = register(&mut source);
+    register_ids(&mut target, user, device);
+    let wire_origin = origin(user, device);
+
+    // Both devices' sale-number counters start at 1. Each completes its own
+    // sale with a blank number and allow_duplicate_sale_number = FALSE: legal
+    // locally because neither replica has a duplicate yet.
+    let source_item = Uuid::new_v4();
+    import_item(&mut source, source_item, "BC-A");
+    let source_document = Uuid::new_v4();
+    let mut source_request = sale_complete_request(
+        Uuid::new_v4(),
+        sale_capture(source_document, Some(source_item), None, ""),
+        user,
+        device,
+    );
+    source_request.allow_duplicate_sale_number = false;
+    let source_receipt = source.complete_sale_bill(source_request).unwrap();
+    assert_eq!(source_receipt.sale_number, "1");
+
+    let target_item = Uuid::new_v4();
+    import_item(&mut target, target_item, "BC-B");
+    let target_document = Uuid::new_v4();
+    let mut target_request = sale_complete_request(
+        Uuid::new_v4(),
+        sale_capture(target_document, Some(target_item), None, ""),
+        user,
+        device,
+    );
+    target_request.allow_duplicate_sale_number = false;
+    let target_receipt = target.complete_sale_bill(target_request).unwrap();
+    assert_eq!(target_receipt.sale_number, "1");
+
+    // Applying the origin's sale on the replica hits the advisory duplicate
+    // gate: a typed error, never a crash and never a silent skip.
+    let pending = pending_kind(&source, KIND_SALE_COMPLETE);
+    let op = op_from_pending(&pending);
+    let error = target
+        .apply_sync_operation(&op, &wire_origin)
+        .expect_err("the duplicate sale-number gate must fire");
+    match &error {
+        StorageError::DuplicateInvoiceConfirmationRequired { warnings } => {
+            assert!(
+                warnings.iter().any(|warning| warning.contains('1')),
+                "warning should name the colliding number: {warnings:?}"
+            );
+        }
+        other => panic!("expected the advisory duplicate gate, got {other:?}"),
+    }
+    assert!(error.to_string().contains("confirm completion to continue"));
+
+    // Nothing partial was applied: the replica keeps only its own sale, its
+    // stock, and knows nothing about the origin's document.
+    assert!(
+        target
+            .load_sale_document(source_document)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        scalar_i64(
+            &target_db.raw(),
+            &format!(
+                "SELECT COUNT(*) FROM item_stock WHERE item_id = '{}'",
+                source_item
+            ),
+        ),
+        0,
+        "the origin's item was never created on the replica"
+    );
+    assert_eq!(target.item_stock_quantity(target_item).unwrap(), "-2");
+    let kept = target.load_sale_document(target_document).unwrap().unwrap();
+    assert_eq!(kept.document.capture.sale_number, "1");
+    assert_eq!(kept.document.revision, 1);
+
+    // Record the failure exactly as sync_client's pull loop does for a failed
+    // apply (src/sync_client.rs): one addressable conflict row, original
+    // operation and origin preserved for a later explicit retry.
+    target
+        .record_sync_conflict(&SyncConflictRecord {
+            op_id: op.op_id,
+            kind: op.kind.clone(),
+            payload_json: serde_json::to_string(&json!({
+                "operation": {
+                    "op_id": op.op_id,
+                    "kind": op.kind,
+                    "payload": op.payload,
+                },
+                "origin": wire_origin,
+                "server_seq": 1,
+            }))
+            .unwrap(),
+            reason: error.to_string(),
+            created_at_ms: 1,
+            document_id: Some(source_document),
+            current_revision: None,
+            current_completed_revision: None,
+        })
+        .unwrap();
+    let conflicts = target.sync_conflicts().unwrap();
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].op_id, op.op_id);
+    assert_eq!(conflicts[0].kind, KIND_SALE_COMPLETE);
+    assert_eq!(conflicts[0].document_id, Some(source_document));
+    assert!(
+        conflicts[0]
+            .reason
+            .contains("confirm completion to continue")
+    );
+
+    // Without resolution the retry still conflicts; the recorded row (not a
+    // silent skip) is the explicit resolution path.
+    assert!(matches!(
+        target.apply_sync_operation(&op, &wire_origin),
+        Err(StorageError::DuplicateInvoiceConfirmationRequired { .. })
+    ));
+    target.clear_sync_conflict(op.op_id).unwrap();
+    assert!(target.sync_conflicts().unwrap().is_empty());
+    assert_eq!(target.item_stock_quantity(target_item).unwrap(), "-2");
+    assert!(
+        target
+            .load_sale_document(source_document)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn sale_draft_ops_replicate_with_revision_continuity_without_stock() {
     let source_db = TempDb::new("sale-draft-source");
     let target_db = TempDb::new("sale-draft-target");

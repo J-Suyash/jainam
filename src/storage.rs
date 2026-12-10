@@ -18,13 +18,20 @@ use crate::purchase_document::{
 };
 
 mod completion;
+mod history;
 mod sale;
+mod stock;
 mod sync;
 
+pub use history::{
+    HistoryDocumentKind, HistoryFilter, HistoryKindFilter, HistoryRow, HistoryStatusFilter,
+    HistoryTab,
+};
 pub use sale::{
     LoadedSaleDocument, SALE_COMPLETION_PENDING_OPERATION_SCHEMA, SALE_PENDING_OPERATION_SCHEMA,
     SaleSearchResult, SaveSaleCapture, SavedSaleDocument, SavedSaleReceipt,
 };
+pub use stock::StockRow;
 pub use sync::{PendingSyncOperation, SyncCatalogItem, SyncConflictRecord};
 pub use sync::{SUPPLIER_NAMESPACE, deterministic_supplier_id};
 
@@ -241,7 +248,7 @@ pub enum StorageError {
     BillNotFound,
     BillNotDraft,
     ItemNotFound,
-    DocumentNotFound,
+    DocumentNotFound(&'static str),
     StaleRevision {
         document_id: Uuid,
         expected_revision: i64,
@@ -314,7 +321,7 @@ impl fmt::Display for StorageError {
             Self::BillNotFound => formatter.write_str("purchase bill was not found"),
             Self::BillNotDraft => formatter.write_str("items can only be added to a draft bill"),
             Self::ItemNotFound => formatter.write_str("item was not found"),
-            Self::DocumentNotFound => formatter.write_str("purchase document was not found"),
+            Self::DocumentNotFound(message) => formatter.write_str(message),
             Self::StaleRevision {
                 expected_revision,
                 current_revision,
@@ -964,7 +971,11 @@ impl LocalStore {
             (1, None)
         } else {
             match current_revision {
-                None => return Err(StorageError::DocumentNotFound),
+                None => {
+                    return Err(StorageError::DocumentNotFound(
+                        "purchase document was not found",
+                    ));
+                }
                 Some(current) if current == request.expected_revision => {
                     (current + 1, Some(current))
                 }
@@ -1494,7 +1505,9 @@ impl LocalStore {
             )
             .optional()?;
         if exists.is_none() {
-            return Err(StorageError::DocumentNotFound);
+            return Err(StorageError::DocumentNotFound(
+                "purchase document was not found",
+            ));
         }
 
         type HistoryRow = (

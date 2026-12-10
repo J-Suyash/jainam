@@ -515,7 +515,11 @@ impl LocalStore {
             (1, None)
         } else {
             match current_revision {
-                None => return Err(StorageError::DocumentNotFound),
+                None => {
+                    return Err(StorageError::DocumentNotFound(
+                        "sale document was not found",
+                    ));
+                }
                 Some(current) if current == request.expected_revision => {
                     (current + 1, Some(current))
                 }
@@ -2038,7 +2042,9 @@ mod tests {
             sale_fixture(document_id, "S-STALE", "North Books"),
             5,
         )) {
-            Err(StorageError::DocumentNotFound) => {}
+            Err(StorageError::DocumentNotFound(message)) => {
+                assert_eq!(message, "sale document was not found")
+            }
             other => panic!("expected DocumentNotFound, got {other:?}"),
         }
 
