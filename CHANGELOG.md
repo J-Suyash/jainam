@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.0.0
+
+**First stable release.** The purchase-entry workflow — supplier and item
+catalogs, bill entry with live exact pricing/GST, partial payments, atomic
+completion with stock and supplier facts, offline sync with an embedded LAN
+server, printing history and label infrastructure — is final and validated
+through the 0.1.0-alpha.1 … alpha.9 series on real usage.
+
+Contains everything listed under **0.1.0-alpha.9** below (item renames,
+quantity default, searchable dropdowns, pre-migration database snapshots,
+duplicate-supplier confirmation, saved-bill toast, live phone validation).
+Future feature work — sale entry and the remaining pages — continues as 1.x
+releases.
+
 ## 0.1.0-alpha.9
 
 - **Renaming an item renames the catalog record:** editing the item name on a

@@ -1,6 +1,6 @@
 # Jainam Book House — status, decisions and operating notes
 
-Updated: 2026-12-10 · app version `0.1.0-alpha.9`
+Updated: 2026-12-10 · app version `1.0.0`
 
 This file records the current plan and the answers already given by the owner so
 work does not drift. It contains no business data.
@@ -177,7 +177,11 @@ token in the app is not acceptable.
 - [ ] Optional local Windows VM setup.
 - [ ] Full accounting, authentication, sync, printing, undo (separate phases).
 
-## Current release (v0.1.0-alpha.9)
+## Current release (v1.0.0)
+
+Stable promotion of 0.1.0-alpha.9 — identical code, final version label. The
+purchase-entry phase is complete; sale entry and the remaining pages continue
+as 1.x releases.
 
 Source changes since alpha.8 (all owner-reported):
 

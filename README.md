@@ -14,7 +14,7 @@ New suppliers are saved and linked automatically inside bill completion; the sep
 cargo run --features desktop
 ```
 
-### Windows (alpha)
+### Windows
 
 Requirements:
 
@@ -39,7 +39,7 @@ The Windows build is a console-subsystem executable, so a console window
 accompanies the UI; closing it closes the application. Uninstalling keeps your
 database.
 
-### Linux (alpha)
+### Linux
 
 Download `jainam-linux-v<version>.tar.gz`, then:
 
@@ -114,4 +114,5 @@ The same desktop app can also host the server: the **Server** panel configures b
 
 Only application source, schema/migrations, build helpers and synthetic tests are published. No SQLite files, session drafts, shop records, exports, reference catalogs, screenshots or credentials are included. The [migrations](migrations/) create a fresh local database; they do not contain shop data. Local planning documents and agent settings are not published.
 
-Releases are prereleases until manually validated. Windows builds are made **only on explicit request**, never automatically on push or release. The current source release does not bundle an older Windows binary.
+Releases carry the version label they were validated under (pre-1.0 releases
+were prereleases; 1.0.0 is the first stable label). Windows builds are made **only on explicit request**, never automatically on push or release. The current source release does not bundle an older Windows binary.
