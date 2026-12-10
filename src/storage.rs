@@ -2048,6 +2048,69 @@ impl LocalStore {
         }
         Ok(changes)
     }
+/// Rename an item master in place, keeping its id, barcode, group and recorded
+/// history. Historical purchase lines keep their stored name snapshots; only
+/// the catalog row and future suggestions show the new name. Fails when the
+/// item does not exist or another catalog item already uses the new name.
+///
+/// Placed inside the [`LocalStore`] impl: this is a plain command, not part of
+/// the completion transaction.
+pub fn rename_purchase_item(
+    &mut self,
+    item_id: Uuid,
+    new_name: &str,
+    actor: AuditActor,
+) -> Result<(), StorageError> {
+    let name = new_name.trim();
+    if name.is_empty() {
+        return Err(StorageError::InvalidInput("item name cannot be empty"));
+    }
+    let now = now_ms();
+    let transaction = self.connection.transaction()?;
+    let revision: i64 = transaction
+        .query_row(
+            "SELECT revision FROM items WHERE id = ?1",
+            [item_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or(StorageError::ItemNotFound)?;
+    let name_conflict: Option<String> = transaction
+        .query_row(
+            "SELECT id FROM items WHERE name = ?1 COLLATE NOCASE AND id <> ?2 LIMIT 1",
+            params![name, item_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if name_conflict.is_some() {
+        return Err(StorageError::InvalidInput(
+            "another catalog item already uses this name",
+        ));
+    }
+    transaction.execute(
+        "UPDATE items SET name = ?2, revision = revision + 1, updated_at_ms = ?3,
+            updated_by_user_id = ?4
+         WHERE id = ?1",
+        params![
+            item_id.to_string(),
+            name,
+            now,
+            actor.user_id.map(|value| value.to_string()),
+        ],
+    )?;
+    record_event(
+        &transaction,
+        "item",
+        item_id,
+        "renamed",
+        revision + 1,
+        &format!("item renamed to {name} (was revision {revision})"),
+        now,
+        actor,
+    )?;
+    transaction.commit()?;
+    Ok(())
+}
 }
 
 // ---------------------------------------------------------------------------
@@ -2695,6 +2758,7 @@ fn ensure_group(
     )?;
     Ok(Some(id))
 }
+
 
 fn record_event(
     transaction: &Transaction<'_>,

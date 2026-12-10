@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Renaming an item renames the catalog record:** editing the item name on a
+  linked row and pressing Update row now renames the item master itself (with
+  an audit event), so the name you typed stays. Historical rows keep their
+  recorded names; renaming onto another item's name is rejected. The
+  barcode-based re-link from the previous release still applies to unlinked
+  rows.
+
 - **Row edits re-link by barcode:** renaming a row in the editor deliberately
   drops its catalog link (free-typed text is a new identity), which made
   Complete bill refuse with "Item #1 is not linked". Pressing Update row now

@@ -3843,6 +3843,43 @@ impl PurchaseEntryView {
                     );
                 }
             }
+        } else if let Some(item_id) = self.line_form.item_id {
+            // A linked row whose name was retyped renames the catalog item
+            // itself, keeping the link. Historical rows keep their recorded
+            // name snapshots; future suggestions show the new name.
+            let linked_name = self
+                .line_form
+                .linked_name
+                .clone()
+                .unwrap_or_default();
+            if values.name.trim() != linked_name.trim() {
+                let actor = AuditActor {
+                    user_id: None,
+                    device_id: self.device_registered.then_some(self.device_id),
+                };
+                let renamed = self.local_store.as_mut().map(|store| {
+                    store
+                        .rename_purchase_item(item_id, &values.name, actor)
+                        .map_err(|error| error.to_string())
+                });
+                match renamed {
+                    Some(Ok(())) => {
+                        self.line_form.linked_name = Some(values.name.clone());
+                        relinked_note = format!(
+                            " Catalog item {} renamed to \"{}\".",
+                            &item_id.to_string()[..8],
+                            values.name.trim()
+                        );
+                    }
+                    Some(Err(message)) => {
+                        set_text(&self.line_form.item_name, linked_name.clone(), cx);
+                        values.name = linked_name;
+                        relinked_note =
+                            format!(" Item name was not changed: {message}.");
+                    }
+                    None => {}
+                }
+            }
         }
 
         // Update never regenerates a barcode; the line's stored raw code (or the

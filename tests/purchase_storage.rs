@@ -1028,6 +1028,59 @@ fn edits_append_history_and_no_per_edit_backup_files_are_created() {
 }
 
 #[test]
+fn rename_purchase_item_updates_the_master_and_rejects_conflicts() {
+    let mut store = LocalStore::in_memory().unwrap();
+    let device_id = Uuid::new_v4();
+    store
+        .register_purchase_device(device_id, "Counter")
+        .unwrap();
+    let created = store
+        .create_purchase_item_on_add(CreatePurchaseItemOnAdd {
+            command_id: Uuid::new_v4(),
+            device_id,
+            name: "Old Name".to_owned(),
+            group_name: Some("Books".to_owned()),
+            barcode: Some("BC-REN".to_owned()),
+            hsn_code: Some("4901".to_owned()),
+        })
+        .unwrap();
+    let item_id = created.item_id;
+    let actor = jainam_inventory::storage::AuditActor {
+        user_id: None,
+        device_id: Some(device_id),
+    };
+
+    // The rename changes the master name in place and is audited.
+    store
+        .rename_purchase_item(item_id, "New Name", actor)
+        .unwrap();
+    let renamed = store
+        .search_purchase_items("New Name", 5)
+        .unwrap()
+        .into_iter()
+        .find(|matched| matched.item_id == item_id)
+        .expect("renamed item stays searchable");
+    assert_eq!(renamed.name, "New Name");
+    assert_eq!(renamed.barcode, "BC-REN");
+    assert!(store.search_purchase_items("Old Name", 5).unwrap().is_empty());
+
+    // Renaming onto another item's name is rejected.
+    let second = store
+        .create_purchase_item_on_add(CreatePurchaseItemOnAdd {
+            command_id: Uuid::new_v4(),
+            device_id,
+            name: "Second Item".to_owned(),
+            group_name: Some("Books".to_owned()),
+            barcode: Some("BC-REN-2".to_owned()),
+            hsn_code: None,
+        })
+        .unwrap();
+    let second_id = second.item_id;
+    assert!(store.rename_purchase_item(second_id, "new name", actor).is_err());
+    assert!(store.rename_purchase_item(second_id, "", actor).is_err());
+}
+
+#[test]
 fn created_on_add_identity_and_item_link_flow_through_revisions_and_history() {
     let mut store = LocalStore::in_memory().unwrap();
     let device_id = Uuid::new_v4();
