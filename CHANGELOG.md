@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Quantity defaults to a real 1:** the quantity field now genuinely holds 1
+  (it was an empty field that only displayed "1", so Add item failed with a
+  positive-number error). Typing 2 replaces the default wholesale — `2`, never
+  `12` — and blank still prices as 1. Unit-tested in the text input's
+  pristine-default replacement rules.
+
 - **Pre-migration database snapshots:** every release that upgrades the schema
   first writes a full copy of the existing database next to it, named with the
   release version doing the upgrade (for example

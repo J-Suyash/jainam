@@ -66,6 +66,10 @@ pub struct TextInput {
     /// numeric default. Cleared by the first edit; never inferred from the text
     /// on focus, so a deliberately typed `0` is preserved.
     numeric_pristine: bool,
+    /// When set together with [`Self::numeric_pristine`], the untouched default
+    /// may be any value (for example the quantity default `1`), not just an
+    /// all-zero decimal; the first real edit replaces it wholesale.
+    pristine_covers_nonzero: bool,
     /// Force ASCII letters to capitals as they are typed (used for GSTIN).
     /// ASCII case changes preserve byte/UTF-16 offsets, so selection is stable.
     uppercase: bool,
@@ -86,6 +90,7 @@ impl TextInput {
             scroll_x: px(0.0),
             numeric: false,
             numeric_pristine: false,
+            pristine_covers_nonzero: false,
             uppercase: false,
         }
     }
@@ -113,6 +118,19 @@ impl TextInput {
     pub fn set_numeric(&mut self, numeric: bool, cx: &mut Context<Self>) {
         self.numeric = numeric;
         self.numeric_pristine = numeric && is_zero_default(&self.content);
+        self.pristine_covers_nonzero = false;
+        cx.notify();
+    }
+
+    /// Mark the field's current programmatic content as a pristine default
+    /// that the first real edit replaces wholesale, even when it is not an
+    /// all-zero decimal (used for the quantity default `1`: typing `2`
+    /// produces `2`, never `12`). Any later edit or programmatic
+    /// [`Self::set_content`] clears the pristine state, so deliberate values
+    /// are never rewritten.
+    pub fn set_numeric_pristine_default(&mut self, cx: &mut Context<Self>) {
+        self.numeric_pristine = true;
+        self.pristine_covers_nonzero = true;
         cx.notify();
     }
 
@@ -429,16 +447,21 @@ fn is_zero_default(text: &str) -> bool {
 }
 
 /// Whether the current caret insertion should replace the pristine numeric
-/// default. Only a non-empty insertion into an untouched all-zero default
-/// qualifies, so deletions, IME unmarking, and ordinary text edits never
-/// collapse the field.
+/// default. Only a non-empty insertion into an untouched default qualifies —
+/// an all-zero decimal always, and any value when the field opted into a
+/// non-zero pristine default — so deletions, IME unmarking, and ordinary text
+/// edits never collapse the field.
 fn should_replace_zero_default(
     numeric: bool,
     pristine: bool,
+    covers_nonzero: bool,
     content: &str,
     new_text: &str,
 ) -> bool {
-    numeric && pristine && !new_text.is_empty() && is_zero_default(content)
+    numeric
+        && pristine
+        && !new_text.is_empty()
+        && (covers_nonzero || is_zero_default(content))
 }
 
 /// Widen a replacement over the whole content when it replaces a pristine
@@ -605,6 +628,7 @@ impl EntityInputHandler for TextInput {
         let replace_default = should_replace_zero_default(
             self.numeric,
             self.numeric_pristine,
+            self.pristine_covers_nonzero,
             &self.content,
             &new_text,
         );
@@ -616,6 +640,7 @@ impl EntityInputHandler for TextInput {
         self.selected_range = range.start + new_text.len()..range.start + new_text.len();
         self.marked_range.take();
         self.numeric_pristine = false;
+        self.pristine_covers_nonzero = false;
         cx.notify();
     }
 
@@ -639,6 +664,7 @@ impl EntityInputHandler for TextInput {
         let replace_default = should_replace_zero_default(
             self.numeric,
             self.numeric_pristine,
+            self.pristine_covers_nonzero,
             &self.content,
             &new_text,
         );
@@ -659,6 +685,7 @@ impl EntityInputHandler for TextInput {
             .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
 
         self.numeric_pristine = false;
+        self.pristine_covers_nonzero = false;
         cx.notify();
     }
 
@@ -1050,19 +1077,22 @@ mod tests {
     #[test]
     fn replace_decision_is_opt_in_and_pristine_only() {
         // Opted-in numeric field still showing its programmatic zero default.
-        assert!(should_replace_zero_default(true, true, "0", "5"));
-        assert!(should_replace_zero_default(true, true, "0.00", "015"));
+        assert!(should_replace_zero_default(true, true, false, "0", "5"));
+        assert!(should_replace_zero_default(true, true, false, "0.00", "015"));
+        // Non-zero pristine default (quantity `1`) replaces wholesale too.
+        assert!(should_replace_zero_default(true, true, true, "1", "2"));
+        assert!(should_replace_zero_default(true, true, true, "1", "2.5"));
         // Deliberate / non-default values are never replaced.
-        assert!(!should_replace_zero_default(true, true, "015", "5"));
-        assert!(!should_replace_zero_default(true, true, "0.5", "5"));
-        assert!(!should_replace_zero_default(true, true, "250.00", "5"));
+        assert!(!should_replace_zero_default(true, true, false, "015", "5"));
+        assert!(!should_replace_zero_default(true, true, false, "0.5", "5"));
+        assert!(!should_replace_zero_default(true, true, false, "250.00", "5"));
         // First edit already consumed, or field not numeric.
-        assert!(!should_replace_zero_default(true, false, "0.00", "5"));
-        assert!(!should_replace_zero_default(false, true, "0.00", "5"));
+        assert!(!should_replace_zero_default(true, false, true, "1", "2"));
+        assert!(!should_replace_zero_default(false, true, false, "0.00", "5"));
         // Empty insertion (delete/backspace/IME unmark) never collapses the field.
-        assert!(!should_replace_zero_default(true, true, "0.00", ""));
+        assert!(!should_replace_zero_default(true, true, false, "0.00", ""));
         // Ordinary text field with a long name.
-        assert!(!should_replace_zero_default(false, true, "A4 sheets", "5"));
+        assert!(!should_replace_zero_default(false, true, false, "A4 sheets", "5"));
     }
 
     #[test]

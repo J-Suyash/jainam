@@ -1031,8 +1031,11 @@ impl PurchaseEntryView {
             linked_barcode: None,
             linked_hsn: None,
         };
-        // Quantity starts blank with the placeholder "1" so the first keystroke
-        // replaces cleanly instead of appending to a real default string.
+        // Quantity starts as a real pristine default of 1: the field shows 1,
+        // "Add item" works without typing it, and the first typed digit
+        // replaces it wholesale (2, never 12). This must run after the
+        // enable_numeric pass below, which would otherwise clear the pristine
+        // state.
         line_form
             .discount_value
             .update(cx, |input, cx| input.set_content("0", cx));
@@ -1052,6 +1055,10 @@ impl PurchaseEntryView {
         ] {
             enable_numeric(numeric, cx);
         }
+        line_form.qty.update(cx, |input, cx| {
+            input.set_content("1", cx);
+            input.set_numeric_pristine_default(cx);
+        });
 
         let supplier = SupplierForm {
             invoice_number: text_input(cx, "Supplier invoice no."),
@@ -1542,7 +1549,8 @@ impl PurchaseEntryView {
     /// untouched so the caller can name the failing field.
     fn form_line_amounts(&self, cx: &App) -> Result<LineAmounts, PriceError> {
         let rate = self.line_form.rate.read(cx).content().to_string();
-        let qty = self.line_form.qty.read(cx).content().to_string();
+        let qty_raw = self.line_form.qty.read(cx).content();
+        let qty = effective_quantity(&qty_raw).to_string();
         let discount = self.line_form.discount_value.read(cx).content().to_string();
         let sgst = self.line_form.sgst.read(cx).content().to_string();
         let cgst = self.line_form.cgst.read(cx).content().to_string();
@@ -1563,12 +1571,12 @@ impl PurchaseEntryView {
         })
     }
 
-    /// Live preview for the item fields before Add. A missing vendor rate or
-    /// quantity is reported as `Incomplete` (a calm state) rather than an error.
+    /// Live preview for the item fields before Add. A missing vendor rate is
+    /// reported as `Incomplete` (a calm state) rather than an error; a blank
+    /// quantity is priced as its default 1.
     fn form_preview(&self, cx: &App) -> PreviewAmounts {
         let rate = self.line_form.rate.read(cx).content().to_string();
-        let qty = self.line_form.qty.read(cx).content().to_string();
-        if rate.trim().is_empty() || qty.trim().is_empty() {
+        if rate.trim().is_empty() {
             return PreviewAmounts::Incomplete;
         }
         match self.form_line_amounts(cx) {
@@ -1636,7 +1644,7 @@ impl PurchaseEntryView {
                 .to_string(),
             size: self.line_form.size.read(cx).content().to_string(),
             hsn: self.line_form.hsn.read(cx).content().to_string(),
-            qty: self.line_form.qty.read(cx).content().trim().to_string(),
+            qty: effective_quantity(&self.line_form.qty.read(cx).content()).to_string(),
             rate: self.line_form.rate.read(cx).content().to_string(),
             discount_value: self.line_form.discount_value.read(cx).content().to_string(),
             sgst: self.line_form.sgst.read(cx).content().to_string(),
@@ -2683,7 +2691,7 @@ impl PurchaseEntryView {
             return;
         };
         self.apply_item_suggestion(suggestion, cx);
-        self.status = "Barcode matched a stored item; name, group and HSN were filled from the catalog. Rate and quantity still need your entries.".to_string();
+        self.status = "Barcode matched a stored item; name, group and HSN were filled from the catalog. Rate still needs your entry; quantity defaults to 1.".to_string();
         self.status_kind = StatusKind::Info;
         self.autosave(cx);
         cx.notify();
@@ -3245,7 +3253,12 @@ impl PurchaseEntryView {
         self.line_form
             .stickers
             .update(cx, |input, cx| input.clear(cx));
-        self.line_form.qty.update(cx, |input, cx| input.clear(cx));
+        // Quantity resets to its pristine default of 1 (replaced wholesale by
+        // the first typed digit) instead of an empty field.
+        self.line_form.qty.update(cx, |input, cx| {
+            input.set_content("1", cx);
+            input.set_numeric_pristine_default(cx);
+        });
         self.line_form
             .discount_value
             .update(cx, |input, cx| input.set_content("0", cx));
@@ -5747,6 +5760,17 @@ fn local_inventory_db_unavailable_detail(build_note: &str) -> String {
     format!(
         "Database detail: {build_note} Supplier and item dropdown searches, catalog item adds, and catalog supplier saves require this local inventory database. Raw session autosave uses a separate UI draft store and is unaffected. No remote server is required."
     )
+}
+
+/// The editor's effective quantity: a blank field means the single unit shown
+/// as its placeholder, so "Add item" works without typing a quantity. Typed
+/// text (including an explicit `0`) is used verbatim and still validated.
+fn effective_quantity(raw: &str) -> &str {
+    if raw.trim().is_empty() {
+        "1"
+    } else {
+        raw.trim()
+    }
 }
 
 fn is_positive_decimal(value: &str) -> bool {
