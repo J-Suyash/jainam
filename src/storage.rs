@@ -471,6 +471,13 @@ impl LocalStore {
             "PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = {BUSY_TIMEOUT_MS};"
         ))?;
+        if file_backed {
+            // Every schema upgrade snapshots the existing file first, named
+            // with the release version, before touching the active database.
+            if let Some(path) = connection.path() {
+                backup_database_before_migration(Path::new(path), &connection)?;
+            }
+        }
         migrate(&mut connection)?;
 
         // Journal decision: local single-host file databases use write-ahead
@@ -2047,6 +2054,110 @@ impl LocalStore {
 // Migration
 // ---------------------------------------------------------------------------
 
+/// Resolve the effective schema version from the `user_version` stamp and the
+/// actual table set. Shared by the in-transaction migration path and the
+/// pre-migration backup probe so both always agree.
+fn resolve_schema_version(stamped_version: i64, tables: &[String]) -> Result<i64, StorageError> {
+    // Resolve the effective version. An unstamped database (user_version = 0)
+    // that already carries an exact known table fingerprint is treated as that
+    // version and migrated forward, so legacy databases created without a
+    // user_version stamp are not locked out.
+    if stamped_version == 0 {
+        if tables.is_empty() {
+            return Ok(0);
+        } else if is_schema(tables, &V1_TABLES) {
+            return Ok(1);
+        } else if is_schema(tables, &V2_TABLES) {
+            return Ok(2);
+        } else if is_schema(tables, &V3_TABLES) {
+            return Ok(3);
+        } else if is_schema(tables, &V4_TABLES) {
+            return Ok(4);
+        } else if is_schema(tables, &V5_TABLES) {
+            return Ok(5);
+        } else {
+            return Err(StorageError::ForeignDatabase);
+        }
+    }
+    // A stamped version is trusted for forward migration, but it must still
+    // contain all core tables for that version. Additional legacy tables are
+    // tolerated: an earlier build created barcode-reservation tables that a
+    // later build no longer uses. Requiring an exact table set would reject
+    // the application's own older databases and could tempt a destructive
+    // reset. Unknown unstamped layouts remain foreign and are never written.
+    let has_core = match stamped_version {
+        1 => contains_schema(tables, &V1_TABLES),
+        2 => contains_schema(tables, &V2_TABLES),
+        3 => contains_schema(tables, &V3_TABLES),
+        4 => contains_schema(tables, &V4_TABLES),
+        5 => contains_schema(tables, &V5_TABLES),
+        _ => false,
+    };
+    if !has_core {
+        return Err(StorageError::ForeignDatabase);
+    }
+    Ok(stamped_version)
+}
+
+/// Snapshot an existing, older-schema database before migrating it in place.
+///
+/// The active database file keeps its static name; the pre-migration copy is
+/// named with the release version performing the upgrade (for example
+/// `inventory.backup-v0.1.0-alpha.8.sqlite3`), so every schema migration has an
+/// exact pre-migration snapshot and no schema change can ever lose data. When
+/// the snapshot cannot be written, opening is refused: an un-backup-able
+/// migration must not run.
+fn backup_database_before_migration(
+    path: &Path,
+    connection: &Connection,
+) -> Result<(), StorageError> {
+    let stamped_version: i64 =
+        connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let tables = user_tables(connection)?;
+    let version = match resolve_schema_version(stamped_version, &tables) {
+        Ok(version) => version,
+        // A foreign layout or a newer stamp is rejected by `migrate` without
+        // any mutation; no snapshot is needed or taken here.
+        Err(_) => return Ok(()),
+    };
+    if version == 0 || version >= SCHEMA_VERSION {
+        // A fresh file needs no snapshot and an already-current file needs no
+        // migration, so no copy is taken.
+        return Ok(());
+    }
+
+    let app_version = env!("CARGO_PKG_VERSION");
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("inventory");
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("sqlite3");
+    let backup_base = path.with_file_name(format!("{stem}.backup-v{app_version}.{extension}"));
+    let mut backup_path = backup_base.clone();
+    let mut copy_index = 0u32;
+    while backup_path.exists() {
+        // Never overwrite an earlier snapshot: repeated migrations of the same
+        // file (or retried launches) each keep their own copy.
+        copy_index += 1;
+        backup_path =
+            path.with_file_name(format!("{stem}.backup-v{app_version}.{copy_index}.{extension}"));
+    }
+
+    let backup_target = backup_path.to_string_lossy().replace('\'', "''");
+    // `VACUUM INTO` writes a consistent, compacted snapshot of the committed
+    // content (including what is currently in the WAL) without modifying the
+    // source database.
+    connection.execute(&format!("VACUUM INTO '{backup_target}'"), [])?;
+    crate::logging::info(format!(
+        "pre-migration backup written: schema {version} -> {SCHEMA_VERSION}, snapshot at {}",
+        backup_path.display()
+    ));
+    Ok(())
+}
+
 fn migrate(connection: &mut Connection) -> Result<(), StorageError> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let stamped_version: i64 =
@@ -2058,46 +2169,7 @@ fn migrate(connection: &mut Connection) -> Result<(), StorageError> {
 
     let tables = user_tables(&transaction)?;
 
-    // Resolve the effective version. An unstamped database (user_version = 0)
-    // that already carries an exact known table fingerprint is treated as that
-    // version and migrated forward, so legacy databases created without a
-    // user_version stamp are not locked out.
-    let version = if stamped_version == 0 {
-        if tables.is_empty() {
-            0
-        } else if is_schema(&tables, &V1_TABLES) {
-            1
-        } else if is_schema(&tables, &V2_TABLES) {
-            2
-        } else if is_schema(&tables, &V3_TABLES) {
-            3
-        } else if is_schema(&tables, &V4_TABLES) {
-            4
-        } else if is_schema(&tables, &V5_TABLES) {
-            5
-        } else {
-            return Err(StorageError::ForeignDatabase);
-        }
-    } else {
-        // A stamped version is trusted for forward migration, but it must still
-        // contain all core tables for that version. Additional legacy tables are
-        // tolerated: an earlier build created barcode-reservation tables that a
-        // later build no longer uses. Requiring an exact table set would reject
-        // the application's own older databases and could tempt a destructive
-        // reset. Unknown unstamped layouts remain foreign and are never written.
-        let has_core = match stamped_version {
-            1 => contains_schema(&tables, &V1_TABLES),
-            2 => contains_schema(&tables, &V2_TABLES),
-            3 => contains_schema(&tables, &V3_TABLES),
-            4 => contains_schema(&tables, &V4_TABLES),
-            5 => contains_schema(&tables, &V5_TABLES),
-            _ => false,
-        };
-        if !has_core {
-            return Err(StorageError::ForeignDatabase);
-        }
-        stamped_version
-    };
+    let version = resolve_schema_version(stamped_version, &tables)?;
 
     if version < SCHEMA_VERSION {
         crate::logging::info(format!(

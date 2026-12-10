@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- **Pre-migration database snapshots:** every release that upgrades the schema
+  first writes a full copy of the existing database next to it, named with the
+  release version doing the upgrade (for example
+  `inventory.backup-v0.1.0-alpha.8.sqlite3`), then migrates the active file in
+  place. The active file keeps its static name; repeated migrations keep
+  separate numbered copies; a failed snapshot refuses to migrate; foreign or
+  newer databases are still rejected without mutation. Verified by a new
+  storage test.
+- **Duplicate-supplier confirmation:** "Save supplier now" pauses with a
+  confirmation panel when a catalog party with the same name *and* the same
+  contact details (phone, GSTIN, email, address) already exists; saving
+  proceeds only via "Save duplicate anyway". Escape cancels.
+- **Saved-bill confirmation toast:** completing a purchase bill now shows a
+  self-dismissing "Bill saved · payable · paid · outstanding" confirmation in
+  addition to the persistent status line.
+- **Live phone validation:** the phone field shows "10 digits, starting 6–9"
+  progress/validity while typing, using the same rule as save-time validation
+  (which was always active and is unchanged).
+- **Save bill draft button removed** from the toolbar by request. The whole
+  save-draft path stays wired (action, handler, draft persistence) but has no
+  trigger — the Ctrl+S binding was removed with the button — so it cannot fire
+  accidentally and can be re-added without new plumbing.
 - **Search field reopens after dismissal:** clicking the top search field or
   pressing Ctrl+F shows the previous results again instead of an empty popup
   that required retyping.

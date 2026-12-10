@@ -185,6 +185,16 @@ impl PurchaseEntryView {
                 } else {
                     StatusKind::Warning
                 };
+                // The saved-bill popup feedback: a self-dismissing confirmation
+                // over the workspace in addition to the persistent status.
+                self.show_toast(
+                    format!(
+                        "Bill saved · payable ₹{} · paid ₹{} · outstanding ₹{}",
+                        receipt.payable, receipt.paid, receipt.balance
+                    ),
+                    self.status_kind,
+                    cx,
+                );
             }
             Err(StorageError::DuplicateInvoiceConfirmationRequired { warnings }) => {
                 self.pending_duplicate_complete = Some((fingerprint, warnings));

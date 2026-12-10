@@ -112,6 +112,26 @@ pub fn validate_contacts(
     })
 }
 
+/// Live typing feedback for the phone field, using the same rule as
+/// `validate_contacts`. Empty means "still blank" (the field is optional);
+/// `Ok(())` means valid; `Err(message)` is the hint to show while typing.
+pub fn phone_feedback(phone: &str) -> Result<(), &'static str> {
+    let phone = phone.trim();
+    if phone.is_empty() {
+        return Ok(());
+    }
+    if phone.len() == 10
+        && matches!(phone.as_bytes()[0], b'6'..=b'9')
+        && phone.bytes().all(|ch| ch.is_ascii_digit())
+    {
+        Ok(())
+    } else if phone.len() < 10 {
+        Err("10 digits, starting 6–9")
+    } else {
+        Err("Use exactly 10 digits starting with 6, 7, 8 or 9")
+    }
+}
+
 fn optional(value: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }

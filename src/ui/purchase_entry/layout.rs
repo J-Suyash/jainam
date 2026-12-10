@@ -8,7 +8,7 @@
 //! table body, so it stays reachable at every horizontal scroll position.
 
 use super::*;
-use jainam_inventory::supplier_validation::{GstinProgress, gstin_progress};
+use jainam_inventory::supplier_validation::{GstinProgress, gstin_progress, phone_feedback};
 
 impl PurchaseEntryView {
     pub(super) fn render_workspace(&self, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -72,6 +72,9 @@ impl PurchaseEntryView {
                     )
                     .children(self.show_help.then(|| self.render_help_panel()))
                     .child(self.workspace_supplier(window, cx))
+                    .children(self.pending_duplicate_supplier.is_some().then(|| {
+                        self.render_duplicate_supplier_warning(cx)
+                    }).flatten())
                     .child(self.workspace_editor(window, cx))
                     .child(self.workspace_table(cx))
                     .child(self.workspace_totals(cx))
@@ -600,11 +603,34 @@ impl PurchaseEntryView {
                     )),
             )
             .children(self.show_supplier_details.then(|| {
+                // Live phone feedback mirrors the GSTIN note: blank stays
+                // quiet (optional), typed digits get progress or an error so
+                // the rule is visible before Save/Complete.
+                let phone_text = self.supplier.contact.read(cx).content().to_string();
+                let (phone_note, phone_color) = match phone_feedback(&phone_text) {
+                    Ok(()) => ("Valid 10-digit mobile", theme::accent()),
+                    Err(message) => (message, theme::danger()),
+                };
+                let show_phone_note = !phone_text.trim().is_empty();
                 div()
                     .flex()
                     .gap_3()
                     .pt_2()
-                    .child(compact_field("Phone · optional", self.supplier.contact.clone()).w(px(160.)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .w(px(160.))
+                            .child(label("Phone · optional"))
+                            .child(self.supplier.contact.clone())
+                            .children(show_phone_note.then(|| {
+                                div()
+                                    .text_size(px(9.0))
+                                    .text_color(phone_color)
+                                    .child(phone_note)
+                            })),
+                    )
                     .child(
                         div()
                             .flex()
@@ -951,6 +977,62 @@ impl PurchaseEntryView {
                         .child(reason),
                 ),
         )
+    }
+
+    /// Pre-create duplicate-supplier confirmation. "Save supplier now" pauses
+    /// here when an existing catalog party already carries the same name and
+    /// the same contact details; storage is not called until the user
+    /// explicitly chooses Save duplicate.
+    fn render_duplicate_supplier_warning(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let existing_name = self.pending_duplicate_supplier.as_ref()?;
+        let panel = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .mt_2()
+            .p_2()
+            .rounded_md()
+            .border_1()
+            .border_color(theme::warning())
+            .bg(theme::warning_soft())
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::warning())
+                    .child("Duplicate supplier with the same details"),
+            )
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(theme::ink_soft())
+                    .child(format!(
+                        "Supplier \"{existing_name}\" already exists in the catalog with the same contact details. Saving again creates a separate, unmerged record. Nothing was saved yet."
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .pt_1()
+                    .child(self.view_button(
+                        "Save duplicate anyway",
+                        None,
+                        self.supplier_duplicate_confirm_focus.clone(),
+                        ButtonAction::ConfirmDuplicateSupplier,
+                        ButtonStyle::Secondary,
+                        cx,
+                    ))
+                    .child(self.view_button(
+                        "Don't save",
+                        None,
+                        self.supplier_duplicate_cancel_focus.clone(),
+                        ButtonAction::CancelDuplicateSupplier,
+                        ButtonStyle::Secondary,
+                        cx,
+                    )),
+            );
+        Some(panel)
     }
 
     /// Pre-create duplicate-name confirmation. Add is paused here and storage
@@ -1999,14 +2081,6 @@ impl PurchaseEntryView {
                         self.new_bill_focus.clone(),
                         ButtonAction::NewBill,
                         ButtonStyle::Secondary,
-                        cx,
-                    ))
-                    .child(self.view_button(
-                        "Save bill draft",
-                        Some("Ctrl S"),
-                        self.save_draft_focus.clone(),
-                        ButtonAction::SaveDraft,
-                        ButtonStyle::Primary,
                         cx,
                     ))
                     .child(self.view_button(

@@ -80,7 +80,6 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", NextField, Some("TextInput")),
         KeyBinding::new("secondary-enter", AddItem, None),
         KeyBinding::new("secondary-f", FocusSearch, None),
-        KeyBinding::new("secondary-s", SaveDraft, None),
         KeyBinding::new("up", SuggestionPrev, None),
         KeyBinding::new("down", SuggestionNext, None),
     ]);
@@ -350,6 +349,10 @@ enum ButtonStyle {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ButtonAction {
     NewBill,
+    // The Save bill draft button was removed from the toolbar, but the whole
+    // path stays wired (action, handler, Ctrl+S unbound by request) so the
+    // button can return without new plumbing.
+    #[allow(dead_code)]
     SaveDraft,
     FinalSave,
     AddItem,
@@ -373,6 +376,8 @@ enum ButtonAction {
     CancelNewBill,
     ConfirmDuplicateAdd,
     CancelDuplicateAdd,
+    ConfirmDuplicateSupplier,
+    CancelDuplicateSupplier,
     ConfirmDuplicateCompletion,
     CancelDuplicateCompletion,
     RetryDatabase,
@@ -933,6 +938,10 @@ pub struct PurchaseEntryView {
     save_conflict: Option<SaveConflict>,
     pending_item_create: Option<PendingItemCreate>,
     pending_duplicate_add: Option<DuplicateAddPrompt>,
+    /// An existing catalog party whose name and contact details exactly match
+    /// the typed supplier. Saving proceeds only after explicit confirmation.
+    pending_duplicate_supplier: Option<String>,
+    supplier_duplicate_confirmed: bool,
     pending_reopen: Option<PurchaseSearchResult>,
     pending_new_bill: bool,
     /// Suppress observer-driven autosave/relink work while a saved document is
@@ -947,10 +956,13 @@ pub struct PurchaseEntryView {
     add_item_focus: FocusHandle,
     cancel_edit_focus: FocusHandle,
     clear_entry_focus: FocusHandle,
+    #[allow(dead_code)]
     save_draft_focus: FocusHandle,
     final_save_focus: FocusHandle,
     duplicate_confirm_focus: FocusHandle,
     duplicate_cancel_focus: FocusHandle,
+    supplier_duplicate_confirm_focus: FocusHandle,
+    supplier_duplicate_cancel_focus: FocusHandle,
     add_payment_focus: FocusHandle,
     help_focus: FocusHandle,
     supplier_details_focus: FocusHandle,
@@ -1172,6 +1184,8 @@ impl PurchaseEntryView {
             save_conflict: None,
             pending_item_create: None,
             pending_duplicate_add: None,
+    pending_duplicate_supplier: None,
+    supplier_duplicate_confirmed: false,
             pending_reopen: None,
             pending_new_bill: false,
             loading_document: false,
@@ -1188,6 +1202,8 @@ impl PurchaseEntryView {
             final_save_focus: focus_handle(cx),
             duplicate_confirm_focus: focus_handle(cx),
             duplicate_cancel_focus: focus_handle(cx),
+            supplier_duplicate_confirm_focus: focus_handle(cx),
+            supplier_duplicate_cancel_focus: focus_handle(cx),
             add_payment_focus: focus_handle(cx),
             help_focus: focus_handle(cx),
             supplier_details_focus: focus_handle(cx),
@@ -2389,7 +2405,7 @@ impl PurchaseEntryView {
                 .expect("local store checked above");
             store.search_purchase_parties(&name, 20)
         };
-        let same_name_count = match existing {
+        let same_name_count = match &existing {
             Ok(matches) => matches
                 .iter()
                 .filter(|matched| same_supplier_name(&matched.name, &name))
@@ -2404,6 +2420,30 @@ impl PurchaseEntryView {
                 return;
             }
         };
+
+        // A party whose name AND whole contact set already match gets an
+        // explicit re-confirmation before a second row is created.
+        if !self.supplier_duplicate_confirmed {
+            let exact_duplicate = match &existing {
+                Ok(matches) => matches.iter().find(|matched| {
+                    same_supplier_name(&matched.name, &name)
+                        && same_supplier_details(matched, phone.as_deref(), gstin.as_deref(), email.as_deref(), address.as_deref())
+                }),
+                Err(_) => None,
+            };
+            if let Some(matched) = exact_duplicate {
+                self.pending_duplicate_supplier = Some(matched.name.clone());
+                self.status = format!(
+                    "Supplier \"{matched_name}\" already exists with the same contact details (id {id}). Save a duplicate anyway?",
+                    matched_name = matched.name,
+                    id = &matched.party_id.to_string()[..8]
+                );
+                self.status_kind = StatusKind::Warning;
+                self.form_error = None;
+                cx.notify();
+                return;
+            }
+        }
 
         let actor = AuditActor {
             user_id: None,
@@ -2439,6 +2479,7 @@ impl PurchaseEntryView {
         // created identity so final completion cannot create it a second time.
         self.supplier_party_id = Some(created_id);
         self.supplier_linked_name = Some(name.clone());
+        self.supplier_duplicate_confirmed = false;
 
         // Confirm searchability against the same read API the autocomplete uses.
         let searchable = {
@@ -3531,7 +3572,19 @@ impl PurchaseEntryView {
                 cx.notify();
             }
             ButtonAction::ConfirmDuplicateAdd => self.confirm_duplicate_add(window, cx),
-            ButtonAction::CancelDuplicateAdd => {
+            ButtonAction::ConfirmDuplicateSupplier => {
+                self.supplier_duplicate_confirmed = true;
+                self.pending_duplicate_supplier = None;
+                self.create_supplier_catalog(window, cx);
+            }
+            ButtonAction::CancelDuplicateSupplier => {
+                self.pending_duplicate_supplier = None;
+                self.supplier_duplicate_confirmed = false;
+                self.status =
+                    "Cancelled the duplicate supplier save. Nothing was created.".to_string();
+                self.status_kind = StatusKind::Info;
+                cx.notify();
+            }            ButtonAction::CancelDuplicateAdd => {
                 self.pending_duplicate_add = None;
                 self.form_error = None;
                 self.status =
@@ -4806,6 +4859,11 @@ impl PurchaseEntryView {
                 "Cancelled the possible-duplicate Add. Nothing was created and entered values were kept."
                     .to_string();
             self.status_kind = StatusKind::Info;
+        } else if self.pending_duplicate_supplier.is_some() {
+            self.pending_duplicate_supplier = None;
+            self.supplier_duplicate_confirmed = false;
+            self.status = "Cancelled the duplicate supplier save. Nothing was created.".to_string();
+            self.status_kind = StatusKind::Info;
         } else if self.pending_new_bill {
             self.pending_new_bill = false;
             self.status = "Kept the current working draft; no new bill was started.".to_string();
@@ -5649,6 +5707,26 @@ fn optional_catalog_text(raw: &str) -> Option<String> {
 /// auto-linked.
 fn same_supplier_name(left: &str, right: &str) -> bool {
     left.trim().eq_ignore_ascii_case(right.trim())
+}
+
+/// `true` when the typed contact set equals the stored party exactly — every
+/// provided field trimmed and ASCII-case-insensitive, missing-on-one-side
+/// never matches, and an all-empty set only matches an all-empty party.
+fn same_supplier_details(
+    matched: &jainam_inventory::storage::CatalogPartyMatch,
+    phone: Option<&str>,
+    gstin: Option<&str>,
+    email: Option<&str>,
+    address: Option<&str>,
+) -> bool {
+    let equal = |stored: &str, typed: Option<&str>| match typed {
+        Some(typed) => !typed.trim().is_empty() && stored.trim().eq_ignore_ascii_case(typed.trim()),
+        None => stored.trim().is_empty(),
+    };
+    equal(&matched.phone, phone)
+        && equal(&matched.gstin, gstin)
+        && equal(&matched.email, email)
+        && equal(&matched.address, address)
 }
 
 const LOCAL_DB_UNAVAILABLE_TITLE: &str = "Local inventory database could not be opened";

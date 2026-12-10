@@ -244,6 +244,81 @@ fn version_one_database_upgrades_and_preserves_legacy_rows_without_auto_posting(
 }
 
 #[test]
+fn migration_snapshots_the_old_database_under_a_version_named_backup() {
+    let database = TempDb::new();
+    {
+        let raw = database.raw();
+        raw.execute_batch(V1_SCHEMA).unwrap();
+        raw.execute_batch("PRAGMA user_version = 1;").unwrap();
+        raw.execute(
+            "INSERT INTO parties (id, name, created_at_ms, updated_at_ms)
+             VALUES ('11111111-1111-1111-1111-111111111111', 'Backed Up Vendor', 1, 1)",
+            [],
+        )
+        .unwrap();
+    }
+
+    // Opening migrates in place; the pre-migration copy must exist beside the
+    // active file, named with the release version performing the upgrade.
+    let store = LocalStore::open(database.path()).expect("v1 database should migrate");
+    assert_eq!(store.schema_version().unwrap(), 5);
+
+    let backup_path = database
+        .dir
+        .join(format!("inventory.backup-v{}.sqlite3", env!("CARGO_PKG_VERSION")));
+    assert!(
+        backup_path.exists(),
+        "pre-migration backup missing at {}",
+        backup_path.display()
+    );
+
+    // The backup holds exactly the pre-migration state: old schema stamp and
+    // the legacy row, untouched.
+    let backup = Connection::open(&backup_path).unwrap();
+    assert_eq!(
+        backup
+            .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        backup
+            .query_row(
+                "SELECT name FROM parties WHERE id = '11111111-1111-1111-1111-111111111111'",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+        "Backed Up Vendor"
+    );
+
+    // The active database kept its static name and holds the migrated data.
+    let raw = database.raw();
+    assert_eq!(
+        raw.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        5
+    );
+    assert_eq!(
+        scalar_i64(&raw, "SELECT COUNT(*) FROM parties WHERE name = 'Backed Up Vendor'"),
+        1
+    );
+    drop(raw);
+    drop(backup);
+
+    // Reopening an already-current database must not create another snapshot.
+    drop(store);
+    let reopened = LocalStore::open(database.path()).expect("current database reopens");
+    assert_eq!(reopened.schema_version().unwrap(), 5);
+    let backups = fs::read_dir(&database.dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_name().to_string_lossy().contains(".backup-v"))
+        .count();
+    assert_eq!(backups, 1, "no extra backup is taken without a migration");
+}
+
+#[test]
 fn newer_and_foreign_databases_are_rejected_without_mutation() {
     // Newer schema version rejects before any write.
     let newer = TempDb::new();
