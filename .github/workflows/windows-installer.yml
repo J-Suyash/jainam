@@ -227,12 +227,17 @@ jobs:
           $tag = "v$env:APP_VERSION"
           # Pre-release labels (alpha/beta/rc) publish as GitHub prereleases;
           # stable versions publish as full releases.
-          $prereleaseFlag = if ($env:APP_VERSION -match 'alpha|beta|rc') { "--prerelease" } else { "" }
           gh release view $tag --json tagName 2>$null | Out-Null
           if ($LASTEXITCODE -ne 0) {
-            gh release create $tag $prereleaseFlag --target "${{ github.sha }}" `
-              --title "Jainam Book House $env:APP_VERSION" `
-              --notes-file "dist\windows\RELEASE-NOTES.md"
+            if ($env:APP_VERSION -match 'alpha|beta|rc') {
+              gh release create $tag --prerelease --target "${{ github.sha }}" `
+                --title "Jainam Book House $env:APP_VERSION" `
+                --notes-file "dist\windows\RELEASE-NOTES.md"
+            } else {
+              gh release create $tag --target "${{ github.sha }}" `
+                --title "Jainam Book House $env:APP_VERSION" `
+                --notes-file "dist\windows\RELEASE-NOTES.md"
+            }
             if ($LASTEXITCODE -ne 0) { throw "Release creation failed" }
           }
           $files = Get-ChildItem "dist\windows" -File | ForEach-Object { $_.FullName }
