@@ -25,8 +25,8 @@ use jainam_inventory::pricing::{
 use jainam_inventory::purchase_completion::{CompletePurchaseBill, PurchasePaymentInput};
 use jainam_inventory::purchase_document::{
     CalculationSnapshot, IdentityResolution, LoadedPurchaseDocument, PartyDisplay,
-    PurchaseAttribution, PurchaseHistoryOperation, PurchaseSearchResult, SavePurchaseCapture,
-    capture_from_ui_snapshot,
+    PurchaseAttribution, PurchaseCapture, PurchaseHistoryOperation, PurchaseSearchResult,
+    SavePurchaseCapture, capture_from_ui_snapshot,
 };
 use jainam_inventory::storage::{AuditActor, CreatePurchaseItemOnAdd, LocalStore, StorageError};
 use jainam_inventory::ui_drafts::{DraftError, DraftStore};
@@ -884,6 +884,11 @@ pub struct PurchaseEntryView {
     /// Last barcode text the fast catalog autofill looked up, so repeated
     /// observer firings do not re-query the same text.
     barcode_autofill_query: Option<String>,
+    /// Saved bills matching the text typed into the invoice-number field;
+    /// selecting one prefills the invoice number and the supplier identity.
+    invoice_matches: Vec<PurchaseSearchResult>,
+    invoice_error: Option<String>,
+    invoice_highlight: usize,
     payments: Vec<PaymentRow>,
     payments_touched: bool,
     syncing_payment_defaults: bool,
@@ -1124,6 +1129,9 @@ impl PurchaseEntryView {
             search_load_scheduled: false,
             search_popup_clicked: false,
             barcode_autofill_query: None,
+            invoice_matches: Vec::new(),
+            invoice_error: None,
+            invoice_highlight: 0,
             payments: Vec::new(),
             payments_touched: false,
             syncing_payment_defaults: false,
@@ -1356,6 +1364,16 @@ impl PurchaseEntryView {
         })
         .detach();
 
+        // The invoice number drives a saved-bill dropdown; picking one prefills
+        // the invoice number and the supplier identity from that bill.
+        let invoice_number = self.supplier.invoice_number.clone();
+        cx.observe(&invoice_number, |this, _, cx| {
+            this.refresh_invoice_matches(cx);
+            this.autosave(cx);
+            cx.notify();
+        })
+        .detach();
+
         // Item name drives the item autocomplete and clears a stale catalog link
         // on free typing so two same-named items stay distinct.
         let item_name = self.line_form.item_name.clone();
@@ -1372,8 +1390,10 @@ impl PurchaseEntryView {
         let barcode = self.line_form.barcode.clone();
         cx.observe(&barcode, |this, _, cx| {
             this.clear_stale_item_link_if_identifier_changed(cx);
-            // A stored barcode/ISBN fills the pending line immediately.
+            // A stored barcode/ISBN fills the pending line immediately; the
+            // dropdown offers the substring matches for everything else.
             this.autofill_line_from_barcode(cx);
+            this.refresh_item_matches_from_barcode(cx);
             this.autosave(cx);
             cx.notify();
         })
@@ -1927,6 +1947,147 @@ impl PurchaseEntryView {
         .detach();
     }
 
+    /// Saved-bill suggestions for the text typed into the invoice-number
+    /// field. Matching is the same bounded invoice-fragment search as the top
+    /// search bar, over every date, excluding the document already open.
+    fn refresh_invoice_matches(&mut self, cx: &mut Context<Self>) {
+        if self.loading_document {
+            return;
+        }
+        let query = self
+            .supplier
+            .invoice_number
+            .read(cx)
+            .content()
+            .trim()
+            .to_string();
+        if query.is_empty() {
+            self.invoice_matches.clear();
+            self.invoice_error = None;
+            return;
+        }
+        let result = self.local_store.as_ref().map(|store| {
+            store.search_purchase_documents_in_range(&query, None, None, 0, SUGGESTION_LIMIT)
+        });
+        match result {
+            Some(Ok(matches)) => {
+                self.invoice_matches = matches
+                    .into_iter()
+                    .filter(|bill| bill.document_id != self.document_id)
+                    .collect();
+                self.invoice_error = None;
+            }
+            Some(Err(error)) => {
+                self.invoice_matches.clear();
+                self.invoice_error = Some(error.to_string());
+            }
+            None => {
+                self.invoice_matches.clear();
+                self.invoice_error = None;
+            }
+        }
+    }
+
+    /// Prefill the invoice number's bill identity: supplier party link, name,
+    /// contacts, and the invoice number itself. Lines, dates and payments of
+    /// the working bill are never touched.
+    fn select_invoice(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(bill) = self.invoice_matches.get(index).cloned() else {
+            return;
+        };
+        self.invoice_matches.clear();
+        if self.document_id == bill.document_id {
+            return;
+        }
+        let loaded = self
+            .local_store
+            .as_ref()
+            .map(|store| store.load_purchase_document(bill.document_id));
+        // The field writes below re-fire the invoice observer; the loading
+        // guard keeps the prefill from immediately re-querying and reopening
+        // the dropdown.
+        self.loading_document = true;
+        let loaded = match loaded {
+            Some(Ok(Some(loaded))) => loaded,
+            _ => {
+                self.loading_document = false;
+                self.invoice_error = Some(format!(
+                    "Saved bill {} could not be opened for prefill.",
+                    bill.supplier_invoice_number
+                ));
+                cx.notify();
+                return;
+            }
+        };
+        let capture = loaded.document.capture.clone();
+        let prefill_error =
+            self.fill_supplier_from_capture(&capture, &loaded.party_display, cx);
+        self.loading_document = false;
+        if let Some(error) = prefill_error {
+            self.invoice_error = Some(error);
+        } else {
+            self.invoice_error = None;
+        }
+        self.status = format!(
+            "Prefilled supplier {} and invoice {} from the saved bill; items, date and payments of the current bill were not changed.",
+            self.supplier.supplier_name.read(cx).content(),
+            capture.supplier_invoice_number
+        );
+        self.status_kind = StatusKind::Info;
+        self.autosave(cx);
+        cx.notify();
+    }
+
+    /// Write one capture's supplier identity into the form. Returns an error
+    /// text on internal failure instead of half-filling the fields.
+    fn fill_supplier_from_capture(
+        &mut self,
+        capture: &PurchaseCapture,
+        party_display: &PartyDisplay,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let (name, contact, address, gstin, email) = match party_display {
+            PartyDisplay::Linked {
+                name,
+                address,
+                phone,
+                gstin,
+                email,
+                ..
+            } => (
+                name.clone(),
+                phone.clone().unwrap_or_default(),
+                address.clone().unwrap_or_default(),
+                gstin.clone().unwrap_or_default(),
+                email.clone().unwrap_or_default(),
+            ),
+            PartyDisplay::Unresolved { entered_name } => (
+                entered_name.clone(),
+                capture.supplier.contact.clone(),
+                capture.supplier.address.clone(),
+                capture.supplier.gstin.clone(),
+                capture.supplier.email.clone(),
+            ),
+        };
+        self.supplier_party_id = capture.supplier.party_id;
+        self.supplier_linked_name = capture
+            .supplier
+            .party_id
+            .map(|_| name.clone())
+            .filter(|name| !name.trim().is_empty());
+        set_text(&self.supplier.supplier_name, name, cx);
+        set_text(&self.supplier.contact, contact, cx);
+        set_text(&self.supplier.address, address, cx);
+        set_text(&self.supplier.gstin, gstin, cx);
+        set_text(&self.supplier.email, email, cx);
+        set_text(
+            &self.supplier.invoice_number,
+            capture.supplier_invoice_number.clone(),
+            cx,
+        );
+        None
+    }
+
     fn refresh_party_matches(&mut self, cx: &mut Context<Self>) {
         if self.loading_document {
             return;
@@ -2018,13 +2179,20 @@ impl PurchaseEntryView {
             self.item_error = None;
             return;
         }
+        self.refresh_item_matches_for_query(&query);
+    }
 
+    /// Search suggestions for one explicit query, whether typed into the item
+    /// name or into the barcode/ISBN box. Fills `item_matches` from the catalog
+    /// plus rows already added this session; the caller decides when the list
+    /// is cleared.
+    fn refresh_item_matches_for_query(&mut self, query: &str) {
         let mut catalog_suggestions: Vec<catalog::ItemSuggestion> = Vec::new();
         self.item_error = None;
         let catalog_result = self
             .local_store
             .as_ref()
-            .map(|store| store.search_purchase_items(&query, SUGGESTION_LIMIT));
+            .map(|store| store.search_purchase_items(query, SUGGESTION_LIMIT));
         match catalog_result {
             Some(Ok(matches)) => {
                 catalog_suggestions.extend(matches.into_iter().map(|matched| {
@@ -2035,6 +2203,8 @@ impl PurchaseEntryView {
                         hsn: matched.hsn_code,
                         group: matched.group_name,
                         custom_group: String::new(),
+                        mrp: matched.default_mrp,
+                        selling_price: matched.default_selling_price,
                         identity: IdentityResolution::ExplicitManual,
                         from_session: false,
                     }
@@ -2058,8 +2228,41 @@ impl PurchaseEntryView {
         let session = catalog::dedupe_session_against_catalog(&catalog_suggestions, session);
         let mut suggestions = catalog_suggestions;
         suggestions.extend(session);
-        self.item_matches = catalog::filter_items(&query, &suggestions);
+        self.item_matches = catalog::filter_items(query, &suggestions);
         self.item_highlight = 0;
+    }
+
+    /// Typing in the barcode/ISBN box also drives the suggestion dropdown: an
+    /// exactly stored barcode autofills silently (see
+    /// `autofill_line_from_barcode`), and anything else offers the substring
+    /// matches for picking. A linked item (autofilled or just selected) clears
+    /// the dropdown.
+    fn refresh_item_matches_from_barcode(&mut self, cx: &mut Context<Self>) {
+        if self.loading_document {
+            return;
+        }
+        let clear = self.line_form.linked_barcode.is_some()
+            || self
+                .line_form
+                .barcode
+                .read(cx)
+                .content()
+                .trim()
+                .is_empty();
+        if clear {
+            self.item_matches.clear();
+            self.item_highlight = 0;
+            self.item_error = None;
+            return;
+        }
+        let query = self
+            .line_form
+            .barcode
+            .read(cx)
+            .content()
+            .trim()
+            .to_string();
+        self.refresh_item_matches_for_query(&query);
     }
 
     /// Barcode changes clear the selected identity. HSN is deliberately editable
@@ -2361,6 +2564,20 @@ impl PurchaseEntryView {
             .hsn
             .update(cx, |input, cx| input.set_content(item.hsn.clone(), cx));
 
+        // Stored master prices prefill MRP and selling price so a known item
+        // needs only rate/quantity. A blank master default never clears a
+        // typed value — nothing stored means nothing to fill from.
+        if !item.mrp.trim().is_empty() {
+            self.line_form
+                .mrp
+                .update(cx, |input, cx| input.set_content(item.mrp.clone(), cx));
+        }
+        if !item.selling_price.trim().is_empty() {
+            self.line_form.selling_price.update(cx, |input, cx| {
+                input.set_content(item.selling_price.clone(), cx)
+            });
+        }
+
         let (group, parsed_custom_group) = if !item.custom_group.trim().is_empty() {
             ItemGroup::from_label(item.custom_group.trim())
         } else {
@@ -2415,6 +2632,8 @@ impl PurchaseEntryView {
                 hsn: matched.hsn_code,
                 group: matched.group_name,
                 custom_group: String::new(),
+                mrp: matched.default_mrp,
+                selling_price: matched.default_selling_price,
                 identity: IdentityResolution::ExplicitManual,
                 from_session: false,
             })
@@ -4591,9 +4810,13 @@ impl PurchaseEntryView {
             self.pending_new_bill = false;
             self.status = "Kept the current working draft; no new bill was started.".to_string();
             self.status_kind = StatusKind::Info;
-        } else if !self.party_matches.is_empty() || !self.item_matches.is_empty() {
+        } else if !self.party_matches.is_empty()
+            || !self.item_matches.is_empty()
+            || !self.invoice_matches.is_empty()
+        {
             self.party_matches.clear();
             self.item_matches.clear();
+            self.invoice_matches.clear();
             self.status = "Closed the autocomplete suggestions. No data was changed.".to_string();
             self.status_kind = StatusKind::Info;
         } else if self.pending_reopen.is_some() {
@@ -4653,9 +4876,27 @@ impl PurchaseEntryView {
                 self.select_party(index, window, cx);
                 return;
             }
-            // Scanner/barcode Enter is the most common path: jump straight to
-            // the item name instead of landing on the group toggle.
+            if focused == self.supplier.invoice_number.read(cx).handle()
+                && !self.invoice_matches.is_empty()
+            {
+                let index = self
+                    .invoice_highlight
+                    .min(self.invoice_matches.len().saturating_sub(1));
+                self.select_invoice(index, cx);
+                return;
+            }
+            // Scanner/barcode Enter is the most common path: pick a
+            // highlighted suggestion when the dropdown is open, otherwise
+            // jump straight to the item name instead of landing on the group
+            // toggle.
             if focused == self.line_form.barcode.read(cx).handle() {
+                if !self.item_matches.is_empty() {
+                    let index = self
+                        .item_highlight
+                        .min(self.item_matches.len().saturating_sub(1));
+                    self.select_item(index, window, cx);
+                    return;
+                }
                 window.focus(&self.line_form.item_name.read(cx).handle());
                 return;
             }
@@ -4671,11 +4912,19 @@ impl PurchaseEntryView {
     ) {
         let focused = window.focused(cx);
         if let Some(focused) = focused {
-            if focused == self.line_form.item_name.read(cx).handle()
-                && !self.item_matches.is_empty()
-            {
+            let on_item_field = focused == self.line_form.item_name.read(cx).handle()
+                || focused == self.line_form.barcode.read(cx).handle();
+            if on_item_field && !self.item_matches.is_empty() {
                 let len = self.item_matches.len();
                 self.item_highlight = (self.item_highlight + len - 1) % len;
+                cx.notify();
+                return;
+            }
+            if focused == self.supplier.invoice_number.read(cx).handle()
+                && !self.invoice_matches.is_empty()
+            {
+                let len = self.invoice_matches.len();
+                self.invoice_highlight = (self.invoice_highlight + len - 1) % len;
                 cx.notify();
                 return;
             }
@@ -4697,10 +4946,18 @@ impl PurchaseEntryView {
     ) {
         let focused = window.focused(cx);
         if let Some(focused) = focused {
-            if focused == self.line_form.item_name.read(cx).handle()
-                && !self.item_matches.is_empty()
-            {
+            let on_item_field = focused == self.line_form.item_name.read(cx).handle()
+                || focused == self.line_form.barcode.read(cx).handle();
+            if on_item_field && !self.item_matches.is_empty() {
                 self.item_highlight = (self.item_highlight + 1) % self.item_matches.len();
+                cx.notify();
+                return;
+            }
+            if focused == self.supplier.invoice_number.read(cx).handle()
+                && !self.invoice_matches.is_empty()
+            {
+                self.invoice_highlight =
+                    (self.invoice_highlight + 1) % self.invoice_matches.len();
                 cx.notify();
                 return;
             }
@@ -4718,7 +4975,22 @@ impl PurchaseEntryView {
     }
 
     fn on_focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
+        // Ctrl+F re-opens the popup for the cached results after a dismissal.
+        self.reopen_search_popup(cx);
         window.focus(&self.search.read(cx).handle());
+    }
+
+    /// Re-open the saved-bill search popup for the cached results when the
+    /// search field regains focus. A dismissal only latches the popup closed;
+    /// it never cleared the results, so focusing the field again shows them
+    /// without retyping the fragment.
+    fn reopen_search_popup(&mut self, cx: &mut Context<Self>) {
+        if !self.search_checked
+            && (!self.search_results.is_empty() || self.search_error.is_some())
+        {
+            self.search_checked = true;
+            cx.notify();
+        }
     }
 
     fn on_save_draft(&mut self, _: &SaveDraft, window: &mut Window, cx: &mut Context<Self>) {

@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+- **Search field reopens after dismissal:** clicking the top search field or
+  pressing Ctrl+F shows the previous results again instead of an empty popup
+  that required retyping.
+- **ISBN/barcode dropdown:** the barcode/ISBN field now offers the same
+  suggestion dropdown as the item-name field (arrow keys, Enter, click).
+  Selecting one fills name, barcode, HSN and group; an exactly stored barcode
+  still autofills immediately.
+- **Item price prefill:** selecting an item suggestion (from either field)
+  also prefills MRP and selling price from the master defaults recorded on
+  that item's last completed bill. Blank defaults never overwrite typed
+  values. GST percentages are not stored per item, so they still come from
+  the bill's tax inputs.
+- **Invoice-number dropdown:** typing in the supplier invoice-number field
+  lists saved bills matching the fragment (party, invoice, date, payment
+  mode). Picking one prefills the invoice number and the supplier identity
+  (party link, name, phone, GSTIN, email, address) without touching the
+  current bill's items, date or payments.
+
 ## 0.1.0-alpha.8 (master-slave-sync merged)
 
 - **Offline sync and embedded server (from the sync line):** background sync

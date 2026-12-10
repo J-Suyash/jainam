@@ -406,6 +406,11 @@ pub struct CatalogItemMatch {
     pub barcode: String,
     pub hsn_code: String,
     pub group_name: String,
+    /// Stored MRP default from the item master; blank when never recorded.
+    pub default_mrp: String,
+    /// Stored selling-price default from the item master; blank when never
+    /// recorded.
+    pub default_selling_price: String,
 }
 
 /// Explicit **Add item** command. This is the only path that creates a catalog
@@ -1793,7 +1798,9 @@ impl LocalStore {
     ///
     /// Tokens are ANDed across the current item name, barcode, HSN code and
     /// group name. `%` and `_` are ordinary characters, duplicate identities stay
-    /// distinct, no price is returned, and no master row is created or updated.
+    /// distinct, and no master row is created or updated. The item's stored
+    /// MRP/selling-price defaults come back read-only so selecting a
+    /// suggestion can prefill the editor; blank means nothing is stored.
     pub fn search_purchase_items(
         &self,
         query: &str,
@@ -1815,7 +1822,8 @@ impl LocalStore {
         );
         let sql = format!(
             "SELECT i.id, i.name, COALESCE(i.barcode, ''), COALESCE(i.hsn_code, ''),
-                    COALESCE(g.name, '')
+                    COALESCE(g.name, ''), COALESCE(i.default_mrp, ''),
+                    COALESCE(i.default_selling_price, '')
              FROM items AS i
              LEFT JOIN item_groups AS g ON g.id = i.item_group_id
              WHERE {}
@@ -1832,17 +1840,22 @@ impl LocalStore {
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
                 row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
             ))
         })?;
         let mut matches = Vec::new();
         for row in rows {
-            let (id, name, barcode, hsn_code, group_name) = row?;
+            let (id, name, barcode, hsn_code, group_name, default_mrp, default_selling_price) =
+                row?;
             matches.push(CatalogItemMatch {
                 item_id: parse_uuid_column(&id)?,
                 name,
                 barcode,
                 hsn_code,
                 group_name,
+                default_mrp,
+                default_selling_price,
             });
         }
         Ok(matches)

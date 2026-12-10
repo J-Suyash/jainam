@@ -58,6 +58,10 @@ pub struct ItemSuggestion {
     pub hsn: String,
     pub group: String,
     pub custom_group: String,
+    /// Master defaults recorded on the last completed bill for this item.
+    /// Blank means nothing stored: the editor's typed value is never cleared.
+    pub mrp: String,
+    pub selling_price: String,
     pub identity: IdentityResolution,
     pub from_session: bool,
 }
@@ -104,6 +108,8 @@ impl SessionItem {
             hsn: self.hsn.clone(),
             group: self.group.clone(),
             custom_group: self.custom_group.clone(),
+            mrp: String::new(),
+            selling_price: String::new(),
             identity: self.identity,
             from_session: true,
         }
@@ -232,6 +238,8 @@ mod tests {
             hsn: String::new(),
             group: group.to_string(),
             custom_group: String::new(),
+            mrp: String::new(),
+            selling_price: String::new(),
             identity: IdentityResolution::NewCatalogCandidate,
             from_session: true,
         }

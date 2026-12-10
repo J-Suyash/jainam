@@ -455,6 +455,18 @@ impl PurchaseEntryView {
                             .relative()
                             .flex_1()
                             .min_w_0()
+                            // Clicking the search field re-opens the popup for
+                            // the cached results after a dismissal, and marks
+                            // the click as "inside the search" so the global
+                            // outside-click dismissal does not immediately
+                            // re-close it.
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                    this.search_popup_clicked = true;
+                                    this.reopen_search_popup(cx);
+                                }),
+                            )
                             .child(self.search.clone())
                             .children(self.search_popup_visible(window, cx)
                                 .then(|| self.render_search_results(cx))
@@ -531,7 +543,10 @@ impl PurchaseEntryView {
                             "Supplier invoice number",
                             self.supplier.invoice_number.clone(),
                         )
-                        .w(px(205.)),
+                        .w(px(205.))
+                        .relative()
+                        .children(self.supplier.invoice_number.read(cx).handle().is_focused(window)
+                            .then(||self.render_invoice_suggestions(cx)).flatten().map(|list|input_dropdown(list,"invoice-popup"))),
                     )
                     .child(compact_field("Bill date", self.supplier.bill_date.clone()).w(px(142.)))
                     .child(
@@ -756,7 +771,11 @@ impl PurchaseEntryView {
                     .flex_wrap()
                     .items_end()
                     .gap_2()
-                    .child(compact_field("Barcode / ISBN", self.line_form.barcode.clone()).w(px(172.)))
+                    .child(compact_field("Barcode / ISBN", self.line_form.barcode.clone())
+                        .w(px(172.))
+                        .relative()
+                        .children(self.line_form.barcode.read(cx).handle().is_focused(window)
+                            .then(||self.render_item_suggestions(cx)).flatten().map(|list|input_dropdown(list,"barcode-popup"))))
                     .child(
                         div()
                             .flex()
@@ -1039,6 +1058,84 @@ impl PurchaseEntryView {
                     )),
             );
         Some(panel)
+    }
+
+    /// Saved-bill dropdown for the invoice-number field. Rows show the
+    /// invoice, party, bill date and payment mode; clicking one prefills the
+    /// supplier identity and invoice number from that bill.
+    fn render_invoice_suggestions(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if self.invoice_matches.is_empty() && self.invoice_error.is_none() {
+            return None;
+        }
+        let mut list = div().flex().flex_col().gap_1().p_1();
+        if let Some(error) = &self.invoice_error {
+            list = list.child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(theme::warning())
+                    .child(format!("Invoice search failed: {error}")),
+            );
+        }
+        list = list.children(
+            self.invoice_matches
+                .iter()
+                .take(SUGGESTION_LIMIT)
+                .enumerate()
+                .map(|(index, bill)| {
+                    let highlighted = index == self.invoice_highlight;
+                    let payment = payment_mode_label(&bill.payment_mode);
+                    div()
+                        .id(SharedString::from(format!(
+                            "invoice-suggestion-{}",
+                            bill.document_id
+                        )))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .when(highlighted, |this| this.bg(theme::accent_soft()))
+                        .hover(|this| this.bg(theme::accent_soft()))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                            this.select_invoice(index, cx)
+                        }))
+                        .child(chip(
+                            payment,
+                            theme::ink_muted(),
+                            theme::panel_alt(),
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(10.5))
+                                .text_color(theme::ink_soft())
+                                .child(bill.supplier_name.clone().unwrap_or_else(|| {
+                                    "(no party)".to_string()
+                                })),
+                        )
+                        .child(
+                            div()
+                                .max_w(px(160.))
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::ink())
+                                .truncate()
+                                .child(bill.supplier_invoice_number.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .text_color(theme::ink_muted())
+                                .child(date::display_for_raw(&bill.bill_date)),
+                        )
+                }),
+        );
+        Some(list)
     }
 
     /// Item autocomplete dropdown. Catalog suggestions carry an item id; rows
