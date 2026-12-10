@@ -72,7 +72,7 @@ jobs:
           Copy-Item "target\release\jainam-inventory.exe" $stage
           Copy-Item "scripts\windows\ATTRIBUTION.txt" $stage
           $readme = @'
-          Jainam Book House — offline purchase-entry application
+          Jainam Book House — offline inventory application (purchase and sale)
 
           Start it from the Start menu or Desktop shortcut, or run
           jainam-inventory.exe from this folder.
@@ -80,8 +80,14 @@ jobs:
           Your business data is stored separately in:
             %LOCALAPPDATA%\JainamBookHouse\inventory.sqlite3
           and is kept when the application is uninstalled. Automated drafts use
-          a sibling purchase-ui-drafts.sqlite3 file. Set JAINAM_DB_PATH to use a
-          different existing inventory file.
+          sibling purchase-ui-drafts.sqlite3 and sale-ui-drafts.sqlite3 files.
+          Every client process migrates the database on open and first writes a
+          version-named backup next to the static inventory.sqlite3 file. Set
+          JAINAM_DB_PATH to use a different existing inventory file.
+
+          Pages: Purchase entry (stock in), Sale entry (stock out), combined
+          History, and Stock (quantity plus net-of-GST and GST-inclusive
+          valuation). Sidebar and top tabs switch pages without losing drafts.
 
           Diagnostics are written to:
             %LOCALAPPDATA%\JainamBookHouse\logs\
@@ -90,9 +96,11 @@ jobs:
                           jainam-inventory.exe --db-check
 
           Complete bill saves local stock, supplier payable/payments, recoverable
-          input GST and item defaults atomically. Full accounting, authentication,
-          remote sync, label printing and undo remain deferred. This prerelease is
-          not code-signed, so Windows may show an unknown-publisher warning.
+          input GST and item defaults atomically; completing a sale deducts stock,
+          records customer payments and applies only completion differences. Full
+          accounting, authentication, label printing and undo remain deferred.
+          This build is not code-signed, so Windows may show an unknown-publisher
+          warning.
           '@
           Set-Content -Path (Join-Path $stage "README-FIRST.txt") -Value $readme -Encoding UTF8
           "STAGE=$stage" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
@@ -186,7 +194,7 @@ jobs:
           [ordered]@{
             version = $version
             tag = "v$version"
-            schema_version = 4
+            schema_version = 6
             published_at = (Get-Date).ToUniversalTime().ToString("o")
             assets = $assets
           } | ConvertTo-Json -Depth 6 | Set-Content "$out\latest.json" -Encoding UTF8
@@ -202,12 +210,15 @@ jobs:
           Standalone executable: jainam-inventory-$version.exe.
 
           This is a native Windows build, so GPU shaders are embedded and no
-          runtime-shaders folder is required. It includes the legacy-database
-          migration fix and optional GSTIN/phone/email validation.
+          runtime-shaders folder is required. New in this release: sale entry that
+          deducts stock, a combined purchase-and-sale history with saved filter
+          tabs, a stock view with net-of-GST and GST-inclusive valuation, sidebar
+          navigation, and sale synchronization. The database migrates to schema 6,
+          writing a version-named backup first and keeping the main filename static.
 
           Limitations: not code-signed, and not manually GUI-tested on
-          a physical Windows machine. Full accounting, authentication, remote sync,
-          label printing and undo remain deferred. Do not treat it as production
+          a physical Windows machine. Full accounting, authentication, label
+          printing and undo remain deferred. Do not treat it as production
           accounting software. Keep an independent backup of real data.
           "@ | Set-Content "$out\RELEASE-NOTES.md" -Encoding UTF8
 
