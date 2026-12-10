@@ -1331,6 +1331,18 @@ impl PurchaseEntryView {
         }
     }
 
+    /// Show the purchase **entry** workspace and focus its barcode field.
+    ///
+    /// Used by the application shell when the Purchase entry page tab (top strip
+    /// or app sidebar) is activated and on startup, so a plain start shows the
+    /// entry form rather than the Sync/Server panels. The purchase page's own
+    /// sidebar still switches to Sync/Server exactly as before.
+    pub fn show_entry_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.nav_page = NavPage::Purchases;
+        self.focus_initial(window, cx);
+        cx.notify();
+    }
+
     fn install_observers(&mut self, cx: &mut Context<Self>) {
         let mut entities = vec![
             self.supplier.invoice_number.clone(),
@@ -4674,6 +4686,19 @@ impl PurchaseEntryView {
         if let Some(document) = self.pending_reopen.take() {
             self.open_document(document.document_id, cx);
         }
+    }
+
+    /// Open a saved purchase document by id from outside the page (the History
+    /// row click). It reuses the same dirty-draft guard as the in-page reopen
+    /// flow, so an unposted working draft is never discarded silently.
+    pub fn open_document_from_history(&mut self, document_id: Uuid, cx: &mut Context<Self>) {
+        if self.working_draft_dirty(cx) {
+            self.status = "The current working draft has changes that are not stored in the inventory database. Save or clear it before opening a document from History. Nothing was replaced.".to_string();
+            self.status_kind = StatusKind::Warning;
+            cx.notify();
+            return;
+        }
+        self.open_document(document_id, cx);
     }
 
     fn open_document(&mut self, document_id: Uuid, cx: &mut Context<Self>) {

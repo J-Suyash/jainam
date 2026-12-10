@@ -3342,6 +3342,19 @@ impl SaleEntryView {
         }
     }
 
+    /// Open a saved sale document by id from outside the page (the History row
+    /// click). It reuses the same dirty-draft guard as the in-page reopen flow,
+    /// so an unposted working draft is never discarded silently.
+    pub fn open_document_from_history(&mut self, document_id: Uuid, cx: &mut Context<Self>) {
+        if self.working_draft_dirty(cx) {
+            self.status = "The current working draft has changes that are not stored in the inventory database. Save or clear it before opening a document from History. Nothing was replaced.".to_string();
+            self.status_kind = StatusKind::Warning;
+            cx.notify();
+            return;
+        }
+        self.open_document(document_id, cx);
+    }
+
     fn open_document(&mut self, document_id: Uuid, cx: &mut Context<Self>) {
         let loaded = self
             .local_store

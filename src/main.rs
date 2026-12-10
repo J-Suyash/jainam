@@ -1,10 +1,11 @@
 //! Jainam Book House — native desktop entry point.
 //!
-//! The window hosts the application shell: the purchase-entry page today,
-//! with sale-entry, history and stock pages as placeholders until their
-//! phases land. Raw UI input is persisted to a standalone UI-draft SQLite
-//! database. Completion posts local purchase/stock facts atomically; full
-//! accounting and remote synchronization remain deferred.
+//! The window hosts the application shell: purchase entry, sale entry, a
+//! read-only combined history and a read-only stock query, all kept alive
+//! across view switches so entry drafts survive. Raw UI input is persisted to
+//! standalone UI-draft SQLite databases. Completion posts local purchase/sale
+//! and stock facts atomically; full accounting and remote synchronization
+//! remain deferred.
 //!
 //! Diagnostics always go to a dated file next to the database (`logs/`). The
 //! same binary supports `--version` and `--db-check`, which creates/migrates a
@@ -164,6 +165,32 @@ fn main() {
          Full accounting, customer ledgers, printing, login and remote sync are deferred."
     );
 
+    // History and Stock are read-only pages. Each gets its own inventory
+    // connection: history-tab CRUD needs `&mut LocalStore`, and this codebase
+    // already proves multi-connection access to the same SQLite file (sync
+    // server plus the separate sale page connection). No page store is shared
+    // or refactored.
+    let history_local_store = match open_local_store(&database_path) {
+        Ok(store) => Some(store),
+        Err(error) => {
+            logging::warn(format!(
+                "inventory DB could not be opened for the history page: {error} ({})",
+                database_path.display()
+            ));
+            None
+        }
+    };
+    let stock_local_store = match open_local_store(&database_path) {
+        Ok(store) => Some(store),
+        Err(error) => {
+            logging::warn(format!(
+                "inventory DB could not be opened for the stock page: {error} ({})",
+                database_path.display()
+            ));
+            None
+        }
+    };
+
     Application::new().run(move |cx: &mut App| {
         ui::bind_keys(cx);
 
@@ -191,6 +218,8 @@ fn main() {
                             sale_build_note.clone(),
                             sale_local_store,
                             sale_draft_store,
+                            history_local_store,
+                            stock_local_store,
                             cx,
                         )
                     })

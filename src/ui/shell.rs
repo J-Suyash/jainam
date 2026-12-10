@@ -1,27 +1,36 @@
 //! Top-level application shell hosting the book's pages.
 //!
-//! The shell owns the four top-level tabs — "Purchase entry", "Sale entry",
-//! "History", "Stock" — and renders exactly one page at a time. The purchase and
-//! sale pages are the real [`PurchaseEntryView`] and [`SaleEntryView`] entities,
-//! each built with its own stores and kept alive across tab switches so its
-//! draft session survives. History and Stock render placeholder panels until
-//! their phases land.
+//! The shell owns the four top-level views — "Purchase entry", "Sale entry",
+//! "History", "Stock" — and renders exactly one page at a time. Navigation is
+//! available both from the compact top tab strip and the app-level left
+//! sidebar; both call the same [`AppShell::activate_page`] path.
 //!
-//! The tab strip is deliberately mouse-only: it registers no key bindings and
-//! no focus stops, so it can never shadow a page key map or take focus from a
-//! field. The window title names the active page.
+//! The purchase and sale pages are the real [`PurchaseEntryView`] and
+//! [`SaleEntryView`] entities, each built with its own stores and kept alive
+//! across view switches so its draft session survives. History and Stock are
+//! the real [`HistoryView`] and [`StockView`] read-only entities; activating
+//! either refreshes it, and a History row click switches to the owning entry
+//! page and asks it to load the document.
+//!
+//! Both navigation surfaces are deliberately mouse-only: they register no key
+//! bindings and no focus stops, so they can never shadow a page key map or take
+//! focus from a field. The window title names the active page.
 
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use gpui::{
-    div, prelude::*, px, AnyElement, ClickEvent, Context, Div, Entity, FontWeight, Render,
-    SharedString, Stateful, Window,
+    AnyElement, ClickEvent, Context, Div, Entity, FontWeight, Render, SharedString, Stateful,
+    Window, div, prelude::*, px,
 };
-use jainam_inventory::storage::LocalStore;
+use jainam_inventory::storage::{HistoryDocumentKind, LocalStore};
 use jainam_inventory::ui_drafts::DraftStore;
+use uuid::Uuid;
 
+use super::history_view::HistoryView;
 use super::purchase_entry::PurchaseEntryView;
 use super::sale_entry::SaleEntryView;
+use super::stock_view::StockView;
 use super::theme;
 
 /// The four top-level pages of the book, in tab-strip order.
@@ -82,9 +91,17 @@ pub struct AppShell {
     /// The sale page entity, built once with its own inventory connection and
     /// sale draft store.
     sale: Entity<SaleEntryView>,
+    /// Read-only combined history page. It owns its own inventory connection;
+    /// the history-tab CRUD needs `&mut LocalStore`, so a private connection is
+    /// cleaner than sharing the entry pages' stores.
+    history: Entity<HistoryView>,
+    /// Read-only stock page with its own inventory connection.
+    stock: Entity<StockView>,
     /// Whether each page's one-time install has run. Each must run exactly once.
     purchase_installed: bool,
     sale_installed: bool,
+    history_installed: bool,
+    stock_installed: bool,
 }
 
 impl AppShell {
@@ -97,6 +114,8 @@ impl AppShell {
         sale_build_note: String,
         sale_local_store: Option<LocalStore>,
         sale_draft_store: Option<DraftStore>,
+        history_local_store: Option<LocalStore>,
+        stock_local_store: Option<LocalStore>,
         cx: &mut Context<Self>,
     ) -> Self {
         let purchase = cx.new(|cx| {
@@ -117,12 +136,18 @@ impl AppShell {
                 cx,
             )
         });
+        let history = cx.new(|cx| HistoryView::new(history_local_store, cx));
+        let stock = cx.new(|cx| StockView::new(stock_local_store, cx));
         Self {
             active_page: ShellPage::PurchaseEntry,
             purchase,
             sale,
+            history,
+            stock,
             purchase_installed: false,
             sale_installed: false,
+            history_installed: false,
+            stock_installed: false,
         }
     }
 
@@ -137,6 +162,27 @@ impl AppShell {
             self.sale_installed = true;
             self.sale.update(cx, |view, cx| view.install(cx));
         }
+        if !self.history_installed {
+            self.history_installed = true;
+            self.history.update(cx, |view, cx| view.install(cx));
+            // The History page cannot switch shell pages itself; hand it a
+            // weak shell handle so a row click can activate the owning page and
+            // load the document without creating an entity cycle.
+            let shell = cx.weak_entity();
+            self.history.update(cx, |view, _cx| {
+                view.set_open_document_handler(Rc::new(move |kind, document_id, window, cx| {
+                    shell
+                        .update(cx, |shell, cx| {
+                            shell.open_history_document(kind, document_id, window, cx);
+                        })
+                        .ok();
+                }));
+            });
+        }
+        if !self.stock_installed {
+            self.stock_installed = true;
+            self.stock.update(cx, |view, cx| view.install(cx));
+        }
     }
 
     /// Focus the active page's first field. Called on startup and whenever a
@@ -145,21 +191,36 @@ impl AppShell {
         match self.active_page {
             ShellPage::PurchaseEntry => {
                 self.purchase
-                    .update(cx, |view, cx| view.focus_initial(window, cx));
+                    .update(cx, |view, cx| view.show_entry_page(window, cx));
             }
             ShellPage::SaleEntry => {
                 self.sale
                     .update(cx, |view, cx| view.focus_initial(window, cx));
             }
-            ShellPage::History | ShellPage::Stock => {}
+            ShellPage::History => {
+                self.history
+                    .update(cx, |view, cx| view.focus_initial(window, cx));
+            }
+            ShellPage::Stock => {
+                self.stock
+                    .update(cx, |view, cx| view.focus_initial(window, cx));
+            }
         }
     }
 
     /// Switch the rendered page. Returning to a page re-focuses its first field;
     /// leaving it blurs whatever held focus so no keystrokes land in a page that
-    /// is no longer mounted.
+    /// is no longer mounted. History and Stock also re-query on activation, so
+    /// newly completed bills and stock movements appear.
     fn activate_page(&mut self, page: ShellPage, window: &mut Window, cx: &mut Context<Self>) {
         if page == self.active_page {
+            // Clicking the already-active Purchase tab still returns from the
+            // purchase page's Sync/Server panels to the entry workspace.
+            if page == ShellPage::PurchaseEntry {
+                self.purchase
+                    .update(cx, |view, cx| view.show_entry_page(window, cx));
+                cx.notify();
+            }
             return;
         }
         self.active_page = page;
@@ -167,13 +228,58 @@ impl AppShell {
         match page {
             ShellPage::PurchaseEntry => {
                 self.purchase
-                    .update(cx, |view, cx| view.focus_initial(window, cx));
+                    .update(cx, |view, cx| view.show_entry_page(window, cx));
             }
             ShellPage::SaleEntry => {
                 self.sale
                     .update(cx, |view, cx| view.focus_initial(window, cx));
             }
-            ShellPage::History | ShellPage::Stock => window.blur(),
+            ShellPage::History => {
+                self.history
+                    .update(cx, |view, cx| view.refresh_on_activate(cx));
+                self.history
+                    .update(cx, |view, cx| view.focus_initial(window, cx));
+            }
+            ShellPage::Stock => {
+                self.stock
+                    .update(cx, |view, cx| view.refresh_on_activate(cx));
+                self.stock
+                    .update(cx, |view, cx| view.focus_initial(window, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Open a document from the History row click: activate the owning page,
+    /// load the document through the page's public helper, then focus it. The
+    /// entry pages guard their own unsaved working draft, so this never
+    /// silently discards unposted work.
+    fn open_history_document(
+        &mut self,
+        kind: HistoryDocumentKind,
+        document_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match kind {
+            HistoryDocumentKind::Purchase => {
+                self.active_page = ShellPage::PurchaseEntry;
+                window.set_window_title(ShellPage::PurchaseEntry.window_title());
+                self.purchase.update(cx, |view, cx| {
+                    view.open_document_from_history(document_id, cx);
+                });
+                self.purchase
+                    .update(cx, |view, cx| view.show_entry_page(window, cx));
+            }
+            HistoryDocumentKind::Sale => {
+                self.active_page = ShellPage::SaleEntry;
+                window.set_window_title(ShellPage::SaleEntry.window_title());
+                self.sale.update(cx, |view, cx| {
+                    view.open_document_from_history(document_id, cx);
+                });
+                self.sale
+                    .update(cx, |view, cx| view.focus_initial(window, cx));
+            }
         }
         cx.notify();
     }
@@ -238,60 +344,97 @@ impl AppShell {
             .child(page.label())
     }
 
+    /// Mouse-only app-level sidebar listing the four views. Like the top tab
+    /// strip it has no focus stops and no key bindings, so it can never shadow
+    /// a page key map or take focus from a field.
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> Div {
+        let active = self.active_page;
+        let mut items = div().flex().flex_col().gap_1();
+        for page in ShellPage::ALL {
+            items = items.child(self.render_sidebar_item(page, page == active, cx));
+        }
+        div()
+            .flex_none()
+            .h_full()
+            .w(px(156.))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_2()
+            .py_3()
+            .bg(theme::sidebar())
+            .border_r_1()
+            .border_color(theme::border())
+            .child(
+                div()
+                    .px_2()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme::ink())
+                    .child("Jainam Book House"),
+            )
+            .child(
+                div()
+                    .px_2()
+                    .text_size(px(9.5))
+                    .text_color(theme::ink_muted())
+                    .child("Inventory views"),
+            )
+            .child(items)
+    }
+
+    fn render_sidebar_item(
+        &self,
+        page: ShellPage,
+        active: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        div()
+            .id(SharedString::from(format!("{}-sidebar", page.element_id())))
+            .flex()
+            .items_center()
+            .h(px(30.))
+            .px_3()
+            .rounded_md()
+            .border_1()
+            .border_color(if active {
+                theme::border()
+            } else {
+                theme::sidebar()
+            })
+            .bg(if active {
+                theme::panel()
+            } else {
+                theme::sidebar()
+            })
+            .text_size(px(11.5))
+            .font_weight(if active {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            })
+            .text_color(if active {
+                theme::accent()
+            } else {
+                theme::ink_soft()
+            })
+            .cursor_pointer()
+            .hover(|this| this.bg(theme::panel()))
+            .on_click(cx.listener(move |shell, _: &ClickEvent, window, cx| {
+                shell.activate_page(page, window, cx);
+            }))
+            .child(page.label())
+    }
+
     /// The single page filling the content area. Only the active page is
-    /// rendered; both real page entities stay alive but unmounted on other tabs.
+    /// rendered; every real page entity stays alive but unmounted on other tabs.
     fn render_active_page(&mut self) -> AnyElement {
         match self.active_page {
             ShellPage::PurchaseEntry => self.purchase.clone().into_any_element(),
             ShellPage::SaleEntry => self.sale.clone().into_any_element(),
-            ShellPage::History => Self::render_placeholder(
-                "History",
-                "Combined purchase and sale history with user-defined filter tabs arrives in a later phase.",
-            ),
-            ShellPage::Stock => Self::render_placeholder(
-                "Stock",
-                "Per-item quantity and valuation at the purchase rate arrives in a later phase.",
-            ),
+            ShellPage::History => self.history.clone().into_any_element(),
+            ShellPage::Stock => self.stock.clone().into_any_element(),
         }
-    }
-
-    /// Placeholder panel for pages whose phases have not landed yet. It is a
-    /// static panel — no inputs and no focus stops — so it can never steal
-    /// focus from the purchase page's fields.
-    fn render_placeholder(title: &'static str, note: &'static str) -> AnyElement {
-        div()
-            .size_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(theme::app_bg())
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .max_w(px(460.))
-                    .px_5()
-                    .py_4()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(theme::border())
-                    .bg(theme::panel())
-                    .text_color(theme::ink())
-                    .child(
-                        div()
-                            .text_size(px(15.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(theme::ink_soft())
-                            .child(note),
-                    ),
-            )
-            .into_any_element()
     }
 }
 
@@ -300,18 +443,27 @@ impl Render for AppShell {
         div()
             .size_full()
             .flex()
-            .flex_col()
+            .flex_row()
             .bg(theme::app_bg())
             .text_color(theme::ink())
             .text_size(px(12.))
-            .child(self.render_tab_strip(cx))
+            .child(self.render_sidebar(cx))
             .child(
                 div()
                     .flex_1()
-                    .min_h_0()
+                    .min_w_0()
+                    .h_full()
                     .flex()
                     .flex_col()
-                    .child(self.render_active_page()),
+                    .child(self.render_tab_strip(cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .child(self.render_active_page()),
+                    ),
             )
     }
 }

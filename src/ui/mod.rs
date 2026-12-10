@@ -1,7 +1,9 @@
 pub mod bill_actions;
+pub mod history_view;
 pub mod purchase_entry;
 pub mod sale_entry;
 pub mod shell;
+pub mod stock_view;
 pub mod text_input;
 pub mod theme;
 
