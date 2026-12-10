@@ -246,7 +246,7 @@ fn v4_migrates_to_v5_preserving_parties_documents_stock_and_reopens() {
     }
 
     let store = database.open();
-    assert_eq!(store.schema_version().unwrap(), 5);
+    assert_eq!(store.schema_version().unwrap(), 6);
     let raw = database.raw();
     assert_eq!(
         scalar_i64(
@@ -279,7 +279,7 @@ fn v4_migrates_to_v5_preserving_parties_documents_stock_and_reopens() {
     drop(store);
 
     let store = database.open();
-    assert_eq!(store.schema_version().unwrap(), 5);
+    assert_eq!(store.schema_version().unwrap(), 6);
     assert_eq!(
         store.search_purchase_parties("Kept Supplier", 10).unwrap()[0].party_id,
         party_id

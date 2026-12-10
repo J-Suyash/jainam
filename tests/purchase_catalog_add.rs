@@ -511,7 +511,7 @@ fn generated_barcode_formatting_stays_in_range() {
 fn v3_contains_only_the_item_command_table() {
     let database = TempDb::new();
     let store = LocalStore::open(database.path()).expect("fresh database should initialize");
-    assert_eq!(store.schema_version().unwrap(), 5);
+    assert_eq!(store.schema_version().unwrap(), 6);
     let raw = database.raw();
     assert_eq!(
         scalar_i64(
@@ -553,7 +553,7 @@ fn unstamped_v1_v2_and_stamped_v2_migrate_to_v3_preserving_rows() {
         .unwrap();
     }
     let store = LocalStore::open(v1.path()).expect("unstamped v1 must migrate");
-    assert_eq!(store.schema_version().unwrap(), 5);
+    assert_eq!(store.schema_version().unwrap(), 6);
     assert_eq!(
         scalar_i64(
             &v1.raw(),
@@ -575,7 +575,7 @@ fn unstamped_v1_v2_and_stamped_v2_migrate_to_v3_preserving_rows() {
         );
     }
     let store = LocalStore::open(v2.path()).expect("unstamped v2 must migrate");
-    assert_eq!(store.schema_version().unwrap(), 5);
+    assert_eq!(store.schema_version().unwrap(), 6);
 
     // Stamped v2 upgrades to v3.
     let stamped = TempDb::new();
@@ -586,7 +586,7 @@ fn unstamped_v1_v2_and_stamped_v2_migrate_to_v3_preserving_rows() {
         raw.execute_batch("PRAGMA user_version = 2;").unwrap();
     }
     let store = LocalStore::open(stamped.path()).expect("stamped v2 must migrate");
-    assert_eq!(store.schema_version().unwrap(), 5);
+    assert_eq!(store.schema_version().unwrap(), 6);
 }
 
 #[test]

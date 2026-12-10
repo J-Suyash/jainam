@@ -6,6 +6,8 @@ pub mod purchase_completion;
 #[path = "ui/purchase_entry/date.rs"]
 pub mod purchase_date;
 pub mod purchase_document;
+pub mod sale_completion;
+pub mod sale_document;
 pub mod storage;
 pub mod supplier_validation;
 #[cfg(feature = "sync")]

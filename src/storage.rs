@@ -31,14 +31,17 @@ pub use crate::purchase_document::{BARCODE_NUMBER_MAX, BARCODE_NUMBER_MIN, gener
 /// `0001_initial.sql`; version 2 adds typed purchase documents; version 3 adds
 /// the explicit idempotent Add-item command with local sequential barcodes;
 /// version 4 adds local completion, stock/payment/supplier/GST facts and item
-/// defaults; version 5 adds the offline sync seen/conflict/state tables. The
-/// ordered migration runner preserves existing legacy rows.
-const SCHEMA_VERSION: i64 = 5;
+/// defaults; version 5 adds the offline sync seen/conflict/state tables;
+/// version 6 adds typed sale documents (no GST), sale completion/payment/stock
+/// facts and history filter tabs. The ordered migration runner preserves
+/// existing legacy rows.
+const SCHEMA_VERSION: i64 = 6;
 const INITIAL_SCHEMA: &str = include_str!("../migrations/0001_initial.sql");
 const V2_SCHEMA: &str = include_str!("../migrations/0002_purchase_documents.sql");
 const V3_SCHEMA: &str = include_str!("../migrations/0003_purchase_item_commands.sql");
 const V4_SCHEMA: &str = include_str!("../migrations/0004_purchase_completion.sql");
 const V5_SCHEMA: &str = include_str!("../migrations/0005_sync.sql");
+const V6_SCHEMA: &str = include_str!("../migrations/0006_sales.sql");
 
 const V4_TABLES: [&str; 24] = [
     "app_users",
@@ -91,6 +94,50 @@ const V5_TABLES: [&str; 27] = [
     "purchase_sequence_counters",
     "purchase_stock_movements",
     "purchase_supplier_movements",
+    "stores",
+    "sync_conflicts",
+    "sync_outbox",
+    "sync_seen_ops",
+    "sync_state",
+];
+
+/// Exact table set owned by schema version 6, sorted. Version 6 adds the sale
+/// document/completion/payment/stock fact tables and `history_tabs`; there is
+/// deliberately no `sale_gst_register`.
+const V6_TABLES: [&str; 38] = [
+    "app_users",
+    "audit_events",
+    "devices",
+    "history_tabs",
+    "item_groups",
+    "item_stock",
+    "items",
+    "parties",
+    "purchase_bills",
+    "purchase_commands",
+    "purchase_completion_commands",
+    "purchase_completions",
+    "purchase_document_changes",
+    "purchase_document_revisions",
+    "purchase_documents",
+    "purchase_gst_register",
+    "purchase_item_commands",
+    "purchase_lines",
+    "purchase_payments",
+    "purchase_pending_operations",
+    "purchase_sequence_counters",
+    "purchase_stock_movements",
+    "purchase_supplier_movements",
+    "sale_commands",
+    "sale_completion_commands",
+    "sale_completions",
+    "sale_document_changes",
+    "sale_document_revisions",
+    "sale_documents",
+    "sale_payments",
+    "sale_pending_operations",
+    "sale_sequence_counters",
+    "sale_stock_movements",
     "stores",
     "sync_conflicts",
     "sync_outbox",
@@ -2138,6 +2185,8 @@ fn resolve_schema_version(stamped_version: i64, tables: &[String]) -> Result<i64
             return Ok(4);
         } else if is_schema(tables, &V5_TABLES) {
             return Ok(5);
+        } else if is_schema(tables, &V6_TABLES) {
+            return Ok(6);
         } else {
             return Err(StorageError::ForeignDatabase);
         }
@@ -2154,6 +2203,7 @@ fn resolve_schema_version(stamped_version: i64, tables: &[String]) -> Result<i64
         3 => contains_schema(tables, &V3_TABLES),
         4 => contains_schema(tables, &V4_TABLES),
         5 => contains_schema(tables, &V5_TABLES),
+        6 => contains_schema(tables, &V6_TABLES),
         _ => false,
     };
     if !has_core {
@@ -2253,6 +2303,9 @@ fn migrate(connection: &mut Connection) -> Result<(), StorageError> {
     }
     if version < 5 {
         transaction.execute_batch(V5_SCHEMA)?;
+    }
+    if version < 6 {
+        transaction.execute_batch(V6_SCHEMA)?;
     }
     transaction.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
 
@@ -2828,12 +2881,16 @@ fn restrict_inventory_permissions(path: &Path) {
 
 #[cfg(test)]
 mod tests {
-    use super::{AuditActor, ItemSelection, LocalStore, NewItem, StorageError};
+    use super::{
+        AuditActor, INITIAL_SCHEMA, ItemSelection, LocalStore, NewItem, StorageError, V2_SCHEMA,
+        V3_SCHEMA, V4_SCHEMA, V5_SCHEMA,
+    };
     use crate::purchase_document::{
         PurchaseAttribution, SavePurchaseCapture, capture_from_ui_snapshot,
     };
     use rusqlite::params;
     use serde_json::json;
+    use std::path::Path;
     use uuid::Uuid;
 
     #[test]
@@ -2892,7 +2949,7 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 5);
+        assert_eq!(store.schema_version().unwrap(), 6);
         assert_eq!(status, "draft");
         assert_eq!(line_count, 1);
         assert_eq!(event_count, 2);
@@ -3139,5 +3196,207 @@ mod tests {
         assert_eq!(changes, 0);
         assert_eq!(commands, 0);
         assert_eq!(pending, 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // Sale schema (migration 0006)
+    // -----------------------------------------------------------------------
+
+    /// File-backed database under a unique temporary directory, mirroring the
+    /// integration-test pattern; every artifact (including any pre-migration
+    /// snapshot) is removed on drop.
+    struct MigrationDb {
+        dir: std::path::PathBuf,
+        db_path: std::path::PathBuf,
+    }
+
+    impl MigrationDb {
+        fn new(label: &str) -> Self {
+            let root = std::env::temp_dir().join("jainam-tests");
+            std::fs::create_dir_all(&root).expect("temporary root should exist");
+            let dir = root.join(format!("jainam-{label}-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).expect("temporary directory should be created");
+            let db_path = dir.join("inventory.sqlite3");
+            Self { dir, db_path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.db_path
+        }
+
+        fn raw(&self) -> rusqlite::Connection {
+            rusqlite::Connection::open(&self.db_path).expect("raw connection should open")
+        }
+    }
+
+    impl Drop for MigrationDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn fresh_database_migrates_to_version_six_with_sale_tables() {
+        let store = LocalStore::in_memory().expect("database should initialize");
+        assert_eq!(store.schema_version().unwrap(), 6);
+        assert_eq!(store.integrity_check().unwrap(), "ok");
+
+        let sale_tables: i64 = store
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'table' AND name IN (
+                    'sale_documents', 'sale_document_revisions',
+                    'sale_document_changes', 'sale_commands',
+                    'sale_pending_operations', 'sale_sequence_counters',
+                    'sale_completions', 'sale_completion_commands',
+                    'sale_payments', 'sale_stock_movements', 'history_tabs')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(sale_tables, 11);
+
+        // Sales never compute GST: no register table exists.
+        let gst_register: i64 = store
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'table' AND name = 'sale_gst_register'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(gst_register, 0);
+
+        let counter: i64 = store
+            .connection
+            .query_row(
+                "SELECT next_value FROM sale_sequence_counters
+                 WHERE counter_name = 'sale_operation'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(counter, 1);
+    }
+
+    #[test]
+    fn version_five_database_migrates_to_six_preserving_purchase_rows() {
+        let database = MigrationDb::new("v5-migration");
+        let party_id = Uuid::new_v4();
+        let document_id = Uuid::new_v4();
+        {
+            let raw = database.raw();
+            raw.execute_batch(INITIAL_SCHEMA).unwrap();
+            raw.execute_batch(V2_SCHEMA).unwrap();
+            raw.execute_batch(V3_SCHEMA).unwrap();
+            raw.execute_batch(V4_SCHEMA).unwrap();
+            raw.execute_batch(V5_SCHEMA).unwrap();
+            raw.execute_batch("PRAGMA user_version = 5;").unwrap();
+            raw.execute(
+                "INSERT INTO parties (id, name, created_at_ms, updated_at_ms)
+                 VALUES (?1, 'Kept Supplier', 1, 1)",
+                params![party_id.to_string()],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO purchase_documents
+                    (id, payment_mode, current_revision, created_at_ms, updated_at_ms)
+                 VALUES (?1, 'cash', 1, 1, 1)",
+                params![document_id.to_string()],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO purchase_document_revisions
+                    (document_id, revision, capture_json, issues_json, saved_at_ms)
+                 VALUES (?1, 1, '{}', '[]', 1)",
+                params![document_id.to_string()],
+            )
+            .unwrap();
+        }
+
+        let store = LocalStore::open(database.path()).expect("v5 database should migrate");
+        assert_eq!(store.schema_version().unwrap(), 6);
+        assert_eq!(store.integrity_check().unwrap(), "ok");
+
+        // The pre-migration versioned snapshot exists and still carries the
+        // v5 stamp with the original rows.
+        let backup_path = database.dir.join(format!(
+            "inventory.backup-v{}.sqlite3",
+            env!("CARGO_PKG_VERSION")
+        ));
+        assert!(
+            backup_path.exists(),
+            "pre-migration backup missing at {}",
+            backup_path.display()
+        );
+        let backup = rusqlite::Connection::open(&backup_path).unwrap();
+        assert_eq!(
+            backup
+                .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            5
+        );
+
+        // Existing purchase data survived the upgrade unchanged.
+        let parties: i64 = store
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM parties WHERE name = 'Kept Supplier'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let documents: i64 = store
+            .connection
+            .query_row("SELECT COUNT(*) FROM purchase_documents", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(parties, 1);
+        assert_eq!(documents, 1);
+
+        // The sale tables arrived empty and ready.
+        for table in [
+            "sale_documents",
+            "sale_document_revisions",
+            "sale_completions",
+            "sale_payments",
+            "sale_stock_movements",
+            "history_tabs",
+        ] {
+            let rows: i64 = store
+                .connection
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(rows, 0, "{table} should start empty");
+        }
+    }
+
+    #[test]
+    fn stamped_version_six_database_is_recognized_as_ours() {
+        let database = MigrationDb::new("v6-reopen");
+        {
+            let store = LocalStore::open(database.path()).unwrap();
+            assert_eq!(store.schema_version().unwrap(), 6);
+        }
+
+        // Reopening the stamped-v6 database recognizes it as ours without a
+        // migration pass and never writes a pre-migration snapshot.
+        let store = LocalStore::open(database.path()).expect("stamped v6 database reopens");
+        assert_eq!(store.schema_version().unwrap(), 6);
+        assert_eq!(store.integrity_check().unwrap(), "ok");
+        let backups = std::fs::read_dir(&database.dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".backup-v"))
+            .count();
+        assert_eq!(
+            backups, 0,
+            "an already-current database must not be backed up again"
+        );
     }
 }
