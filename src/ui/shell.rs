@@ -1,27 +1,27 @@
 //! Top-level application shell hosting the book's pages.
 //!
 //! The shell owns the four top-level tabs — "Purchase entry", "Sale entry",
-//! "History", "Stock" — and renders exactly one page at a time. The purchase
-//! page is the real [`PurchaseEntryView`], constructed with the same `::new`
-//! arguments as in v1.0.0 (`build_note`, `database_path`, `local_store`,
-//! `draft_store`) and kept alive across tab switches so its draft session
-//! survives. Sale, History and Stock render placeholder panels until their
-//! phases land; they are not wired to any store yet.
+//! "History", "Stock" — and renders exactly one page at a time. The purchase and
+//! sale pages are the real [`PurchaseEntryView`] and [`SaleEntryView`] entities,
+//! each built with its own stores and kept alive across tab switches so its
+//! draft session survives. History and Stock render placeholder panels until
+//! their phases land.
 //!
 //! The tab strip is deliberately mouse-only: it registers no key bindings and
-//! no focus stops, so it can never shadow the purchase key map or take focus
-//! from a purchase field. The window title names the active page.
+//! no focus stops, so it can never shadow a page key map or take focus from a
+//! field. The window title names the active page.
 
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, Entity, FontWeight, Render, SharedString, Stateful,
-    Window, div, prelude::*, px,
+    div, prelude::*, px, AnyElement, ClickEvent, Context, Div, Entity, FontWeight, Render,
+    SharedString, Stateful, Window,
 };
 use jainam_inventory::storage::LocalStore;
 use jainam_inventory::ui_drafts::DraftStore;
 
 use super::purchase_entry::PurchaseEntryView;
+use super::sale_entry::SaleEntryView;
 use super::theme;
 
 /// The four top-level pages of the book, in tab-strip order.
@@ -77,66 +77,103 @@ pub struct AppShell {
     /// Page currently filling the content area below the tab strip. The
     /// purchase page is the default so a plain start behaves as in v1.0.0.
     active_page: ShellPage,
-    /// The purchase page entity. Built with the same arguments as v1.0.0 and
-    /// never rebuilt, so drafts, revisions and device identity persist.
+    /// The purchase page entity, built once and kept alive across tab switches.
     purchase: Entity<PurchaseEntryView>,
-    /// Whether `PurchaseEntryView::install` has run. It must run exactly once.
+    /// The sale page entity, built once with its own inventory connection and
+    /// sale draft store.
+    sale: Entity<SaleEntryView>,
+    /// Whether each page's one-time install has run. Each must run exactly once.
     purchase_installed: bool,
+    sale_installed: bool,
 }
 
 impl AppShell {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         build_note: String,
         database_path: PathBuf,
         local_store: Option<LocalStore>,
         draft_store: Option<DraftStore>,
+        sale_build_note: String,
+        sale_local_store: Option<LocalStore>,
+        sale_draft_store: Option<DraftStore>,
         cx: &mut Context<Self>,
     ) -> Self {
         let purchase = cx.new(|cx| {
-            PurchaseEntryView::new(build_note, database_path, local_store, draft_store, cx)
+            PurchaseEntryView::new(
+                build_note,
+                database_path.clone(),
+                local_store,
+                draft_store,
+                cx,
+            )
+        });
+        let sale = cx.new(|cx| {
+            SaleEntryView::new(
+                sale_build_note,
+                database_path,
+                sale_local_store,
+                sale_draft_store,
+                cx,
+            )
         });
         Self {
             active_page: ShellPage::PurchaseEntry,
             purchase,
+            sale,
             purchase_installed: false,
+            sale_installed: false,
         }
     }
 
-    /// Run the purchase page's one-time install (draft restore + observers).
-    /// Called from `main` after the window opens; later calls are no-ops.
+    /// Run each page's one-time install (draft restore + observers). Called from
+    /// `main` after the window opens; later calls are no-ops.
     pub fn install(&mut self, cx: &mut Context<Self>) {
-        if self.purchase_installed {
-            return;
+        if !self.purchase_installed {
+            self.purchase_installed = true;
+            self.purchase.update(cx, |view, cx| view.install(cx));
         }
-        self.purchase_installed = true;
-        self.purchase.update(cx, |view, cx| view.install(cx));
+        if !self.sale_installed {
+            self.sale_installed = true;
+            self.sale.update(cx, |view, cx| view.install(cx));
+        }
     }
 
-    /// Focus the active page's first field. The purchase page forwards to
-    /// `PurchaseEntryView::focus_initial`; placeholder pages own no fields.
-    /// Called on startup and whenever the purchase tab is activated.
+    /// Focus the active page's first field. Called on startup and whenever a
+    /// page tab is activated.
     pub fn focus_initial(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_page == ShellPage::PurchaseEntry {
-            self.purchase
-                .update(cx, |view, cx| view.focus_initial(window, cx));
+        match self.active_page {
+            ShellPage::PurchaseEntry => {
+                self.purchase
+                    .update(cx, |view, cx| view.focus_initial(window, cx));
+            }
+            ShellPage::SaleEntry => {
+                self.sale
+                    .update(cx, |view, cx| view.focus_initial(window, cx));
+            }
+            ShellPage::History | ShellPage::Stock => {}
         }
     }
 
-    /// Switch the rendered page. Returning to the purchase page re-focuses its
-    /// first field; leaving it blurs whatever held focus so no keystrokes land
-    /// in a page that is no longer mounted. Placeholder pages cannot take
-    /// focus themselves.
+    /// Switch the rendered page. Returning to a page re-focuses its first field;
+    /// leaving it blurs whatever held focus so no keystrokes land in a page that
+    /// is no longer mounted.
     fn activate_page(&mut self, page: ShellPage, window: &mut Window, cx: &mut Context<Self>) {
         if page == self.active_page {
             return;
         }
         self.active_page = page;
         window.set_window_title(page.window_title());
-        if page == ShellPage::PurchaseEntry {
-            self.purchase
-                .update(cx, |view, cx| view.focus_initial(window, cx));
-        } else {
-            window.blur();
+        match page {
+            ShellPage::PurchaseEntry => {
+                self.purchase
+                    .update(cx, |view, cx| view.focus_initial(window, cx));
+            }
+            ShellPage::SaleEntry => {
+                self.sale
+                    .update(cx, |view, cx| view.focus_initial(window, cx));
+            }
+            ShellPage::History | ShellPage::Stock => window.blur(),
         }
         cx.notify();
     }
@@ -202,14 +239,11 @@ impl AppShell {
     }
 
     /// The single page filling the content area. Only the active page is
-    /// rendered; the purchase entity stays alive but unmounted on other tabs.
+    /// rendered; both real page entities stay alive but unmounted on other tabs.
     fn render_active_page(&mut self) -> AnyElement {
         match self.active_page {
             ShellPage::PurchaseEntry => self.purchase.clone().into_any_element(),
-            ShellPage::SaleEntry => Self::render_placeholder(
-                "Sale entry",
-                "Sale bills, customer payments and stock deduction arrive in a later phase. Nothing here posts stock or accounting yet.",
-            ),
+            ShellPage::SaleEntry => self.sale.clone().into_any_element(),
             ShellPage::History => Self::render_placeholder(
                 "History",
                 "Combined purchase and sale history with user-defined filter tabs arrives in a later phase.",

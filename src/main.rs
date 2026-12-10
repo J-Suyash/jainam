@@ -18,10 +18,12 @@ use std::env;
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    App, AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
+    px, size, App, AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions,
 };
 use jainam_inventory::logging;
-use local_startup::{drafts_path_for, local_database_path, open_draft_store, open_local_store};
+use local_startup::{
+    drafts_path_for, local_database_path, open_draft_store, open_local_store, sale_drafts_path_for,
+};
 
 use crate::ui::shell::AppShell;
 
@@ -135,6 +137,33 @@ fn main() {
          Full accounting is pending; printing, login and remote sync are deferred."
     );
 
+    // The sale page gets its own inventory connection and its own sale draft
+    // file so purchase state is never touched. Multiple connections to the same
+    // SQLite file are already used by the sync server.
+    let (sale_local_store, sale_database_status) = match open_local_store(&database_path) {
+        Ok(store) => (Some(store), database_status.clone()),
+        Err(error) => {
+            let detail = format!(
+                "inventory DB could not be opened for the sale page: {error} ({})",
+                database_path.display()
+            );
+            logging::warn(detail.clone());
+            (None, detail)
+        }
+    };
+    let sale_drafts_path = sale_drafts_path_for(&database_path);
+    let (sale_draft_store, sale_drafts_status) = open_draft_store(&sale_drafts_path);
+    if sale_draft_store.is_none() {
+        logging::warn(format!(
+            "sale draft store unavailable: {sale_drafts_status}"
+        ));
+    }
+    let sale_build_note = format!(
+        "Native GPUI 0.2.2 build. {sale_database_status}. Sale UI draft store: {sale_drafts_status}. {log_note}. \
+         Sale completion deducts stock locally and records customer payments; selling prices are GST-inclusive. \
+         Full accounting, customer ledgers, printing, login and remote sync are deferred."
+    );
+
     Application::new().run(move |cx: &mut App| {
         ui::bind_keys(cx);
 
@@ -159,6 +188,9 @@ fn main() {
                             database_path.clone(),
                             local_store,
                             draft_store,
+                            sale_build_note.clone(),
+                            sale_local_store,
+                            sale_draft_store,
                             cx,
                         )
                     })
@@ -209,7 +241,11 @@ fn run_db_check(database_path: &Path, log_path: Option<&Path>) -> i32 {
         logging::warn(format!("db-check draft store unavailable: {status}"));
     }
 
-    if integrity == "ok" { 0 } else { 1 }
+    if integrity == "ok" {
+        0
+    } else {
+        1
+    }
 }
 
 fn parse_args() -> Result<Args, String> {
