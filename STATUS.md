@@ -199,6 +199,21 @@ Linux release is built and headless-checked locally, then uploaded to the
 release. The Windows workflow is run manually with `publish_release` enabled;
 its run id and verified assets are recorded below after it completes.
 
+Windows workflow run `48495038816` passed tests, native build, sync tool
+builds, headless DB create/migrate, NSIS installer build, silent
+install/uninstall smoke test, packaging and prerelease publish. Linux was
+built locally, `--db-check`-verified (schema 5, integrity ok) and uploaded.
+
+Verified assets on `v0.1.0-alpha.9` (prerelease):
+
+- `jainam-book-house-setup-0.1.0-alpha.9.exe` (installer)
+- `jainam-book-house-portable-0.1.0-alpha.9.zip`
+- `jainam-inventory-0.1.0-alpha.9.exe`
+- `jainam-sync-0.1.0-alpha.9.exe`, `jainam-sync-server-0.1.0-alpha.9.exe`
+- `jainam-linux-v0.1.0-alpha.9.tar.gz` (SHA-256
+  `27177d9d0378a69bbb17dd4b3b74210d487ff201217c62d3fe3aab78c7aff239`)
+- `SHA256SUMS.txt`, `SHA256SUMS-linux.txt`, `latest.json`, `RELEASE-NOTES.md`
+
 ## Previous release (v0.1.0-alpha.8)
 
 Source fixes for the owner-reported UI issues:
