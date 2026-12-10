@@ -2234,7 +2234,7 @@ fn resolve_schema_version(stamped_version: i64, tables: &[String]) -> Result<i64
 ///
 /// The active database file keeps its static name; the pre-migration copy is
 /// named with the release version performing the upgrade (for example
-/// `inventory.backup-v1.0.0.sqlite3`), so every schema migration has an
+/// `inventory.backup-v1.0.1.sqlite3`), so every schema migration has an
 /// exact pre-migration snapshot and no schema change can ever lose data. When
 /// the snapshot cannot be written, opening is refused: an un-backup-able
 /// migration must not run.

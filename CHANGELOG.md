@@ -1,5 +1,45 @@
 # Changelog
 
+## 1.0.1
+
+**Sale entry, combined transaction history, and stock views.** Purchases still
+increase stock; sales now decrease it. Everything remains local-first and offline.
+
+- **Sale entry page** mirrors the purchase page: customer search (walk-in sales
+  keep no party), selling-price lines that are GST-inclusive with no tax math,
+  item and bill discounts, signed freight, round-off, and partial/split
+  payments. Cash defaults fully paid and Credit unpaid. Drafts autosave to their
+  own local UI-draft database. Completing a sale deducts stock atomically,
+  records customer payments, and updates the item's selling-price default only
+  when the rate was explicitly changed. Sale numbers are auto-generated and
+  remain editable; duplicates are advisory and require explicit confirmation.
+- **Selling below zero is allowed.** Before completion the page projects each
+  item's resulting quantity and asks for an explicit "Sell anyway" when any
+  item would go negative; the completion receipt also reports those items by
+  name. The backend stays authoritative and never blocks the sale.
+- **Combined history** lists purchase and sale bills together, newest first,
+  with kind/status/date/text filters and user-defined filter tabs persisted in
+  the inventory database. The built-in "All" tab cannot be deleted, and a
+  corrupt saved tab falls back to All with a visible warning. Clicking a row
+  opens the owning bill.
+- **Stock view** shows each item's current quantity, last movement, and
+  valuation in two columns — net of GST and GST-inclusive — taken from the
+  frozen snapshot of the item's latest completed purchase. Never-priced items
+  show "—" and a negative quantity yields a negative value.
+- **Navigation**: a mouse-only app sidebar lists the four pages (Purchase entry,
+  Sale entry, History, Stock) alongside the existing top tabs. The Purchase
+  tab always opens the entry workspace (previously it could land on the
+  Sync/Server panels when no server was configured). Switching pages keeps
+  in-progress purchase and sale drafts alive.
+- **Sync** now carries sales like purchases: sale drafts and completions
+  produce pending operations and new sale wire kinds, so replicas apply the
+  origin device's allocated sale number instead of allocating their own.
+- **Database** schema migrates to version 6 (sale documents/revisions/commands,
+  sale completions, payments, stock movements, and history tabs). Every client
+  process on the host migrates on open, always writes a version-named
+  pre-migration backup first (refusing to migrate if the backup cannot be
+  written), and keeps the main database filename static.
+
 ## 1.0.0
 
 **First stable release.** The purchase-entry workflow — supplier and item

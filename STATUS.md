@@ -1,6 +1,6 @@
 # Jainam Book House — status, decisions and operating notes
 
-Updated: 2026-12-10 · app version `1.0.0`
+Updated: 2026-12-10 · app version `1.0.1`
 
 This file records the current plan and the answers already given by the owner so
 work does not drift. It contains no business data.
@@ -10,8 +10,15 @@ work does not drift. It contains no business data.
 Working locally, offline, with a native GPUI desktop UI:
 
 - purchase entry, live exact pricing/GST, partial/split payments;
+- sale entry with customers or walk-ins, GST-inclusive selling price, partial/split payments, and an explicit negative-stock confirmation;
 - atomic **Complete bill** (stock, supplier payable/payment facts, recoverable
   input GST, item defaults, immutable revisions);
+- sale completion that deducts stock atomically, records customer payments, and
+  applies only the difference from the last completed revision;
+- combined purchase-and-sale history with user-defined, persisted filter tabs;
+- per-item stock view with quantity, last movement, and net-of-GST plus
+  GST-inclusive valuation from the latest completed purchase;
+- offline sync covering both purchases and sales;
 - audited completion edits that apply only differences from the last completed
   revision;
 - named drafts, reopen, invoice **or supplier** search (no recent-drafts panel);

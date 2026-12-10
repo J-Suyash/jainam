@@ -1,8 +1,10 @@
 # Jainam Book House inventory
 
-Native Rust/GPUI purchase-entry preview for Jainam Book House, laid out for approximately 1366×768 desktop monitors.
+Native Rust/GPUI inventory application for Jainam Book House — purchase entry, sale entry, combined transaction history, and stock views — laid out for approximately 1366×768 desktop monitors.
 
 The page has editable supplier and item details, percentage or per-unit rupee discounts, mirrored SGST/CGST or exclusive IGST, separate manual MRP/selling price, and immediate price previews. Bill adjustments do not change item rates. Raw session inputs are saved in a separate local UI-draft SQLite database; named typed purchase drafts can be saved to and reopened from the inventory database. Neither draft save posts stock or accounts. New items are created only on explicit Add; blank local barcodes use the next `J` + six-digit code beginning at `J100000`.
+
+The **sale entry** page mirrors purchase entry for the customer side: customer search or walk-in sales, selling-price lines that are already GST-inclusive (no tax math), item and bill discounts, freight and round-off, and partial/split payments, with its own local draft database. Completing a sale deducts stock atomically and records customer payments; the page warns (never blocks) when a sale would take an item below zero. A combined **History** page lists purchase and sale bills together with user-defined filter tabs, and a **Stock** page shows quantity, last movement, and valuation both net of GST and GST-inclusive. A left sidebar and the top tabs switch between the four pages without losing in-progress drafts.
 
 **Complete bill** atomically saves a frozen purchase revision, updates local stock, records supplier payable/payments and recoverable input GST, and updates item HSN/MRP/selling defaults. Cash defaults fully paid and Credit unpaid; partial and split-source payments are editable. Completed bills can be revised: only differences from the last completion affect stock/balances, and prior revisions remain in History. Duplicate invoices require confirmation. Full accounting is marked **pending**; no server is required.
 
