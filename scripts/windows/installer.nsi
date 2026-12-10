@@ -13,10 +13,10 @@ Unicode true
 !include "LogicLib.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "0.1.0-alpha.8"
+  !define APP_VERSION "0.1.0-alpha.9"
 !endif
 !ifndef APP_VERSION_NUM
-  !define APP_VERSION_NUM "0.1.0.8"
+  !define APP_VERSION_NUM "0.1.0.9"
 !endif
 !ifndef STAGE
   !define STAGE "stage"

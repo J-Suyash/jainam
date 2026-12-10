@@ -1,13 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-alpha.9
 
 - **Renaming an item renames the catalog record:** editing the item name on a
   linked row and pressing Update row now renames the item master itself (with
   an audit event), so the name you typed stays. Historical rows keep their
   recorded names; renaming onto another item's name is rejected. The
-  barcode-based re-link from the previous release still applies to unlinked
-  rows.
+  barcode-based re-link still applies to unlinked rows.
 
 - **Row edits re-link by barcode:** renaming a row in the editor deliberately
   drops its catalog link (free-typed text is a new identity), which made
@@ -61,6 +60,11 @@
   mode). Picking one prefills the invoice number and the supplier identity
   (party link, name, phone, GSTIN, email, address) without touching the
   current bill's items, date or payments.
+
+Validation: all isolated tests pass (purchase, storage, printing and the sync
+suites); Linux debug and release builds pass; the release binary reports
+version 0.1.0-alpha.9. Windows installer build is handled by the workflow with
+the matching release label.
 
 ## 0.1.0-alpha.8 (master-slave-sync merged)
 

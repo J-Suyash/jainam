@@ -1,6 +1,6 @@
 # Jainam Book House — status, decisions and operating notes
 
-Updated: 2026-12-09 · app version `0.1.0-alpha.8`
+Updated: 2026-12-10 · app version `0.1.0-alpha.9`
 
 This file records the current plan and the answers already given by the owner so
 work does not drift. It contains no business data.
@@ -177,7 +177,29 @@ token in the app is not acceptable.
 - [ ] Optional local Windows VM setup.
 - [ ] Full accounting, authentication, sync, printing, undo (separate phases).
 
-## Current release (v0.1.0-alpha.8)
+## Current release (v0.1.0-alpha.9)
+
+Source changes since alpha.8 (all owner-reported):
+
+- item renames: editing a linked row's name renames the catalog item (audited),
+  so typed names stay; unlinked rows re-link by exact barcode on Update;
+- quantity holds a real default of 1, replaced wholesale by the first typed
+  digit (2, never 12) — Add item no longer demands a typed quantity;
+- searchable dropdowns: ISBN/barcode and invoice-number fields list matches and
+  autofill (invoice prefill brings the supplier identity); item selection
+  prefills MRP/selling price from recorded master defaults;
+- the saved-bill search popup reopens with cached results on click/Ctrl+F;
+- duplicate supplier with identical details requires an explicit confirmation;
+  completing a bill shows a saved-confirmation toast; live phone validation;
+- the Save bill draft button was removed (path kept wired, unbound);
+- storage: every schema upgrade writes a pre-migration snapshot named with the
+  release version next to the static-named active database.
+
+Linux release is built and headless-checked locally, then uploaded to the
+release. The Windows workflow is run manually with `publish_release` enabled;
+its run id and verified assets are recorded below after it completes.
+
+## Previous release (v0.1.0-alpha.8)
 
 Source fixes for the owner-reported UI issues:
 

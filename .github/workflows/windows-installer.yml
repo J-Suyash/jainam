@@ -5,9 +5,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Version label without the leading v (example 0.1.0-alpha.8)
+        description: Version label without the leading v (example 0.1.0-alpha.9)
         required: true
-        default: 0.1.0-alpha.8
+        default: 0.1.0-alpha.9
       publish_release:
         description: Create/update the GitHub prerelease and attach assets
         type: boolean
