@@ -9,9 +9,12 @@ use crate::purchase_completion::CompletePurchaseBill;
 use crate::purchase_document::{
     PurchaseAttribution, PurchaseCapture, SavePurchaseCapture, SupplierCapture,
 };
+use crate::sale_completion::CompleteSaleBill;
+use crate::sale_document::SaleCapture;
 use crate::sync_protocol::{
     self, KIND_DOCUMENT_CREATE, KIND_DOCUMENT_EDIT, KIND_PURCHASE_COMPLETE,
-    KIND_PURCHASE_COMPLETED_EDIT, SyncOperation, SyncOrigin,
+    KIND_PURCHASE_COMPLETED_EDIT, KIND_SALE_COMPLETE, KIND_SALE_COMPLETED_EDIT,
+    KIND_SALE_DOCUMENT_CREATE, KIND_SALE_DOCUMENT_EDIT, SyncOperation, SyncOrigin,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -19,6 +22,11 @@ use sha2::{Digest, Sha256};
 use super::*;
 
 const SYNC_CURSOR_KEY: &str = "server_cursor";
+
+/// Revision tables behind the two pending queues. Identifiers cannot be bound
+/// as SQL parameters, so the hash helpers take them as constants only.
+const PURCHASE_REVISIONS_TABLE: &str = "purchase_document_revisions";
+const SALE_REVISIONS_TABLE: &str = "sale_document_revisions";
 
 /// Fixed namespace for deterministic auto-created supplier UUIDs. Changing this
 /// value would split replicas, so it is part of the storage contract.
@@ -87,6 +95,17 @@ struct ItemIdentity {
 enum AppliedRequest {
     Document(SavePurchaseCapture),
     Completion(CompletePurchaseBill),
+    SaleDocument(SaveSaleCapture),
+    SaleCompletion(CompleteSaleBill),
+}
+
+/// Which revision table a pending operation belongs to. The purchase and sale
+/// queues are separate tables with independent local sequences; the union
+/// reader tags each row so kind mapping and base hashes stay per-seam.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingSource {
+    Purchase,
+    Sale,
 }
 
 impl LocalStore {
@@ -96,6 +115,12 @@ impl LocalStore {
 
     /// Oldest local operations not yet marked seen and not currently blocked by
     /// a recorded conflict. `limit` is capped at the protocol batch size.
+    ///
+    /// Reads the purchase and sale pending queues as one union, ordered by the
+    /// database-local sequence; a purchase-only queue keeps the exact previous
+    /// order. Sale rows map to sale wire kinds, purchase rows to purchase
+    /// wire kinds — the stored kind vocabulary is shared, the source table
+    /// decides the mapping.
     pub fn pending_sync_operations(
         &self,
         limit: usize,
@@ -105,21 +130,34 @@ impl LocalStore {
         }
         let limit = limit.min(sync_protocol::MAX_BATCH) as i64;
         let mut statement = self.connection.prepare(
-            "SELECT p.command_id, p.operation_kind, p.request_json, p.local_sequence,
-                    p.document_id
-             FROM purchase_pending_operations AS p
-             WHERE p.operation_kind IN ('create', 'edit', 'complete', 'completed_edit')
+            "SELECT command_id, operation_kind, request_json, local_sequence, document_id, 0 AS source
+             FROM purchase_pending_operations
+             WHERE operation_kind IN ('create', 'edit', 'complete', 'completed_edit')
                AND NOT EXISTS (
-                   SELECT 1 FROM sync_seen_ops AS s WHERE s.op_id = p.command_id
+                   SELECT 1 FROM sync_seen_ops AS s WHERE s.op_id = command_id
                )
                AND NOT EXISTS (
-                   SELECT 1 FROM sync_conflicts AS c WHERE c.op_id = p.command_id
+                   SELECT 1 FROM sync_conflicts AS c WHERE c.op_id = command_id
                )
                AND NOT EXISTS (
                    SELECT 1 FROM sync_conflicts AS c
-                   WHERE c.document_id IS NOT NULL AND c.document_id = p.document_id
+                   WHERE c.document_id IS NOT NULL AND c.document_id = document_id
                )
-             ORDER BY p.local_sequence ASC
+             UNION ALL
+             SELECT command_id, operation_kind, request_json, local_sequence, document_id, 1 AS source
+             FROM sale_pending_operations
+             WHERE operation_kind IN ('create', 'edit', 'complete', 'completed_edit')
+               AND NOT EXISTS (
+                   SELECT 1 FROM sync_seen_ops AS s WHERE s.op_id = command_id
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM sync_conflicts AS c WHERE c.op_id = command_id
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM sync_conflicts AS c
+                   WHERE c.document_id IS NOT NULL AND c.document_id = document_id
+               )
+             ORDER BY local_sequence ASC, source ASC
              LIMIT ?1",
         )?;
         let rows = statement.query_map([limit], |row| {
@@ -129,14 +167,25 @@ impl LocalStore {
                 row.get::<_, String>(2)?,
                 row.get::<_, i64>(3)?,
                 row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)?,
             ))
         })?;
         let mut operations = Vec::new();
         for row in rows {
-            let (command_id, stored_kind, payload_json, local_sequence, document_id) = row?;
-            let kind = sync_protocol::wire_kind(&stored_kind)
-                .map(str::to_owned)
-                .unwrap_or(stored_kind);
+            let (command_id, stored_kind, payload_json, local_sequence, document_id, source) = row?;
+            let source = if source == 0 {
+                PendingSource::Purchase
+            } else {
+                PendingSource::Sale
+            };
+            let kind = match source {
+                PendingSource::Purchase => sync_protocol::wire_kind(&stored_kind)
+                    .map(str::to_owned)
+                    .unwrap_or(stored_kind),
+                PendingSource::Sale => sync_protocol::sale_wire_kind(&stored_kind)
+                    .map(str::to_owned)
+                    .unwrap_or(stored_kind),
+            };
             let document_id = parse_uuid_column(&document_id)?;
             let (payload_document, expected, expected_completed) =
                 request_revisions(&kind, &payload_json)?;
@@ -145,21 +194,58 @@ impl LocalStore {
                     "pending operation document id does not match its payload",
                 ));
             }
+            let (base_hash, base_completed_hash) = match source {
+                PendingSource::Purchase => (
+                    if expected == 0 {
+                        None
+                    } else {
+                        revision_sync_hash(
+                            &self.connection,
+                            PURCHASE_REVISIONS_TABLE,
+                            document_id,
+                            expected,
+                        )?
+                    },
+                    match expected_completed {
+                        None | Some(0) => None,
+                        Some(revision) => revision_sync_hash(
+                            &self.connection,
+                            PURCHASE_REVISIONS_TABLE,
+                            document_id,
+                            revision,
+                        )?,
+                    },
+                ),
+                PendingSource::Sale => (
+                    if expected == 0 {
+                        None
+                    } else {
+                        revision_sync_hash(
+                            &self.connection,
+                            SALE_REVISIONS_TABLE,
+                            document_id,
+                            expected,
+                        )?
+                    },
+                    match expected_completed {
+                        None | Some(0) => None,
+                        Some(revision) => revision_sync_hash(
+                            &self.connection,
+                            SALE_REVISIONS_TABLE,
+                            document_id,
+                            revision,
+                        )?,
+                    },
+                ),
+            };
             operations.push(PendingSyncOperation {
                 op_id: parse_uuid_column(&command_id)?,
                 kind,
                 payload_json,
                 local_sequence,
                 document_id,
-                base_hash: if expected == 0 {
-                    None
-                } else {
-                    revision_sync_hash(&self.connection, document_id, expected)?
-                },
-                base_completed_hash: match expected_completed {
-                    None | Some(0) => None,
-                    Some(revision) => revision_sync_hash(&self.connection, document_id, revision)?,
-                },
+                base_hash,
+                base_completed_hash,
             });
         }
         Ok(operations)
@@ -340,13 +426,19 @@ impl LocalStore {
     }
 
     /// Stable content hash for one saved revision, used as a sync base. `None`
-    /// means revision 0 (a new document).
+    /// means revision 0 (a new document). Purchase documents only; sale
+    /// operations hash their own revision table.
     pub fn document_sync_basis(
         &self,
         document_id: Uuid,
         revision: i64,
     ) -> Result<Option<String>, StorageError> {
-        revision_sync_hash(&self.connection, document_id, revision)
+        revision_sync_hash(
+            &self.connection,
+            PURCHASE_REVISIONS_TABLE,
+            document_id,
+            revision,
+        )
     }
 
     // -----------------------------------------------------------------
@@ -378,7 +470,7 @@ impl LocalStore {
         }
 
         let request = parse_apply_request(op)?;
-        let (document_id, expected_revision, expected_completed_revision) =
+        let (document_id, expected_revision, expected_completed_revision, source) =
             applied_revisions(&request);
         self.ensure_sync_origin(origin)?;
 
@@ -388,14 +480,20 @@ impl LocalStore {
         // Branch-divergence guard: a matching revision number is not enough if
         // the content behind that number differs. This prevents a second edit
         // from silently replacing another device's accepted branch.
-        let base = revision_sync_hash_optional(&transaction, document_id, expected_revision)?;
+        let revisions = match source {
+            PendingSource::Purchase => PURCHASE_REVISIONS_TABLE,
+            PendingSource::Sale => SALE_REVISIONS_TABLE,
+        };
+        let base =
+            revision_sync_hash_optional(&transaction, revisions, document_id, expected_revision)?;
         if expected_revision > 0 && base.as_deref() != op.base_hash.as_deref() {
             return Err(StorageError::SyncDiverged(
                 "operation base revision content does not match this replica".into(),
             ));
         }
         if let Some(completed) = expected_completed_revision {
-            let base = revision_sync_hash_optional(&transaction, document_id, completed)?;
+            let base =
+                revision_sync_hash_optional(&transaction, revisions, document_id, completed)?;
             if completed > 0 && base.as_deref() != op.base_completed_hash.as_deref() {
                 return Err(StorageError::SyncDiverged(
                     "operation base completed revision content does not match this replica".into(),
@@ -416,6 +514,16 @@ impl LocalStore {
                 request.attribution = origin_attribution(origin);
                 ensure_catalog_in_tx(&transaction, &request.capture, actor)?;
                 Self::complete_purchase_bill_in_tx(&transaction, request)?;
+            }
+            AppliedRequest::SaleDocument(mut request) => {
+                request.attribution = origin_attribution(origin);
+                ensure_sale_catalog_in_tx(&transaction, &request.capture, actor)?;
+                Self::save_sale_capture_in_tx(&transaction, request)?;
+            }
+            AppliedRequest::SaleCompletion(mut request) => {
+                request.attribution = origin_attribution(origin);
+                ensure_sale_catalog_in_tx(&transaction, &request.capture, actor)?;
+                Self::complete_sale_bill_in_tx(&transaction, request)?;
             }
         }
         transaction.execute(
@@ -568,12 +676,15 @@ fn request_revisions(
 /// Stable hash of the content of one saved revision. Deliberately excludes
 /// wall-clock time and attribution (which may legitimately differ between
 /// replicas) while covering the raw capture, frozen calculation and named issues.
+/// `table` must be one of the two revision-table constants; identifiers cannot
+/// be bound parameters.
 fn revision_sync_hash(
     connection: &Connection,
+    table: &str,
     document_id: Uuid,
     revision: i64,
 ) -> Result<Option<String>, StorageError> {
-    match revision_sync_hash_optional(connection, document_id, revision)? {
+    match revision_sync_hash_optional(connection, table, document_id, revision)? {
         Some(hash) => Ok(Some(hash)),
         None => Err(StorageError::CorruptDocument(
             "pending operation's base revision is missing",
@@ -583,19 +694,21 @@ fn revision_sync_hash(
 
 fn revision_sync_hash_optional(
     connection: &Connection,
+    table: &str,
     document_id: Uuid,
     revision: i64,
 ) -> Result<Option<String>, StorageError> {
     if revision == 0 {
         return Ok(None);
     }
+    let sql = format!(
+        "SELECT capture_json, snapshot_json, issues_json
+         FROM {table} WHERE document_id = ?1 AND revision = ?2"
+    );
     let row: Option<(String, Option<String>, String)> = connection
-        .query_row(
-            "SELECT capture_json, snapshot_json, issues_json
-             FROM purchase_document_revisions WHERE document_id = ?1 AND revision = ?2",
-            params![document_id.to_string(), revision],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
+        .query_row(&sql, params![document_id.to_string(), revision], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
         .optional()?;
     let Some((capture, snapshot, issues)) = row else {
         return Ok(None);
@@ -645,6 +758,45 @@ fn ensure_catalog_in_tx(
                 group_name,
                 &line.barcode,
                 &line.hsn,
+                actor,
+                now,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Ensure the catalog identities referenced by a sale capture exist with
+/// exactly their stable ids: the explicitly linked customer party (never a
+/// walk-in name) and every linked line item. Party contact details are
+/// refreshed from the capture with the same live-reference policy suppliers
+/// use; sale lines carry no HSN, so items are ensured without one.
+fn ensure_sale_catalog_in_tx(
+    transaction: &Transaction<'_>,
+    capture: &SaleCapture,
+    actor: AuditActor,
+) -> Result<(), StorageError> {
+    if let Some(party_id) = capture.customer.party_id {
+        let customer = SupplierCapture {
+            party_id: Some(party_id),
+            name: capture.customer.name.clone(),
+            address: capture.customer.address.clone(),
+            contact: capture.customer.contact.clone(),
+            gstin: capture.customer.gstin.clone(),
+            email: capture.customer.email.clone(),
+        };
+        ensure_supplier_with_id_in_tx(transaction, party_id, &customer, actor)?;
+    }
+    let now = now_ms();
+    for line in &capture.lines {
+        if let Some(item_id) = line.item_id {
+            ensure_item_with_id_in_tx(
+                transaction,
+                item_id,
+                &line.item_name,
+                &line.group,
+                &line.barcode,
+                "",
                 actor,
                 now,
             )?;
@@ -993,21 +1145,43 @@ fn parse_apply_request(op: &SyncOperation) -> Result<AppliedRequest, StorageErro
         KIND_PURCHASE_COMPLETE | KIND_PURCHASE_COMPLETED_EDIT => Ok(AppliedRequest::Completion(
             serde_json::from_value(op.payload.clone())?,
         )),
+        KIND_SALE_DOCUMENT_CREATE | KIND_SALE_DOCUMENT_EDIT => Ok(AppliedRequest::SaleDocument(
+            serde_json::from_value(op.payload.clone())?,
+        )),
+        KIND_SALE_COMPLETE | KIND_SALE_COMPLETED_EDIT => Ok(AppliedRequest::SaleCompletion(
+            serde_json::from_value(op.payload.clone())?,
+        )),
         other => Err(StorageError::SyncConflict(format!(
             "unsupported sync operation kind {other:?}"
         ))),
     }
 }
 
-fn applied_revisions(request: &AppliedRequest) -> (Uuid, i64, Option<i64>) {
+fn applied_revisions(request: &AppliedRequest) -> (Uuid, i64, Option<i64>, PendingSource) {
     match request {
-        AppliedRequest::Document(request) => {
-            (request.capture.document_id, request.expected_revision, None)
-        }
+        AppliedRequest::Document(request) => (
+            request.capture.document_id,
+            request.expected_revision,
+            None,
+            PendingSource::Purchase,
+        ),
         AppliedRequest::Completion(request) => (
             request.document_id,
             request.expected_revision,
             Some(request.expected_completed_revision),
+            PendingSource::Purchase,
+        ),
+        AppliedRequest::SaleDocument(request) => (
+            request.capture.document_id,
+            request.expected_revision,
+            None,
+            PendingSource::Sale,
+        ),
+        AppliedRequest::SaleCompletion(request) => (
+            request.document_id,
+            request.expected_revision,
+            Some(request.expected_completed_revision),
+            PendingSource::Sale,
         ),
     }
 }

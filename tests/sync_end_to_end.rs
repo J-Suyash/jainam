@@ -10,9 +10,13 @@ use jainam_inventory::purchase_document::{
     IdentityResolution, PurchaseAttribution, PurchaseCapture, SavePurchaseCapture,
     capture_from_ui_snapshot,
 };
+use jainam_inventory::sale_completion::{CompleteSaleBill, SalePaymentInput};
+use jainam_inventory::sale_document::capture_from_ui_snapshot as sale_capture_from_ui_snapshot;
 use jainam_inventory::storage::{AuditActor, LocalStore, SyncCatalogItem};
 use jainam_inventory::sync_client::{SyncClient, login_database, run_sync, sync_database};
-use jainam_inventory::sync_protocol::{PROTOCOL, PushRequest, SyncOperation, SyncOrigin};
+use jainam_inventory::sync_protocol::{
+    KIND_SALE_COMPLETE, PROTOCOL, PushRequest, SyncOperation, SyncOrigin,
+};
 use jainam_inventory::sync_server::{ServerConfig, SyncServer, serve_on};
 use serde_json::json;
 use uuid::Uuid;
@@ -552,4 +556,145 @@ fn server_restart_keeps_tokens_and_operation_log() {
     let pulled = reopened.pull(0, 200).unwrap();
     assert_eq!(pulled.operations.len(), 1);
     assert_eq!(pulled.operations[0].kind, "document.create");
+}
+
+#[test]
+fn sale_completions_replicate_through_the_server() {
+    let fixture = Fixture::new();
+    let mut server = fixture.server();
+    let user = server.add_user("owner", "Owner", "123456").unwrap();
+
+    let mut a = fixture.store("a.sqlite3");
+    let device = Uuid::new_v4();
+    a.register_purchase_device(device, "Sale counter").unwrap();
+    // Catalog exists only on device A: the server must ensure the exact
+    // stable ids when applying the sale completion.
+    let party = a
+        .create_party("Customer", None, None, None, None, AuditActor::default())
+        .unwrap();
+    let item = Uuid::new_v4();
+    a.import_catalog_item(
+        &SyncCatalogItem {
+            item_id: item,
+            name: "Book".into(),
+            group_name: "Books".into(),
+            barcode: "BC-1".into(),
+            hsn_code: "4901".into(),
+        },
+        AuditActor::default(),
+    )
+    .unwrap();
+
+    let document = Uuid::new_v4();
+    let mut sale_capture = sale_capture_from_ui_snapshot(
+        document,
+        &json!({
+            "customer": {
+                "customer_name": "Customer",
+                "sale_number": "S-E2E",
+                "bill_date": "10/12/2026",
+                "payment_mode": "credit"
+            },
+            "bill": {"discount_mode":"percent","discount_value":"0","freight":"0","roundoff":""},
+            "lines": [{
+                "seq": 1,
+                "item_name": "Book",
+                "barcode": "BC-1",
+                "group": "Books",
+                "qty": "2",
+                "rate": "50",
+                "discount_mode": "percent",
+                "discount_value": "0",
+                "mrp": "60"
+            }]
+        }),
+    )
+    .unwrap();
+    sale_capture.customer.party_id = Some(party);
+    sale_capture.lines[0].item_id = Some(item);
+    sale_capture.lines[0].identity_resolution = IdentityResolution::ExactBarcode;
+    let request = CompleteSaleBill {
+        command_id: Uuid::new_v4(),
+        document_id: document,
+        expected_revision: 0,
+        expected_completed_revision: 0,
+        capture: sale_capture,
+        attribution: PurchaseAttribution {
+            user_id: None,
+            device_id: Some(device),
+            client_ip: None,
+        },
+        payments: vec![SalePaymentInput {
+            payment_id: Uuid::new_v4(),
+            method: "Cash".into(),
+            amount: "100".into(),
+            reference: "receipt".into(),
+        }],
+        allow_duplicate_sale_number: false,
+    };
+    a.complete_sale_bill(request).unwrap();
+
+    let operations = pending_ops(&a);
+    assert_eq!(operations.len(), 1);
+    assert_eq!(operations[0].kind, KIND_SALE_COMPLETE);
+    let response = server
+        .push(
+            PushRequest {
+                protocol: PROTOCOL.into(),
+                operations: operations.clone(),
+            },
+            origin(user),
+        )
+        .unwrap();
+    assert!(response.conflicts.is_empty());
+    assert_eq!(response.accepted.len(), 1);
+
+    // Lost-ack retry: the identical operation is accepted with the same
+    // sequence and applies no second stock or payment effect.
+    let replay = server
+        .push(
+            PushRequest {
+                protocol: PROTOCOL.into(),
+                operations,
+            },
+            origin(user),
+        )
+        .unwrap();
+    assert!(replay.conflicts.is_empty());
+    assert_eq!(
+        replay.accepted[0].server_seq,
+        response.accepted[0].server_seq
+    );
+
+    let mut b = fixture.store("b.sqlite3");
+    apply_pulled(&mut b, &server, 0);
+
+    assert_eq!(a.item_stock_quantity(item).unwrap(), "-2");
+    assert_eq!(b.item_stock_quantity(item).unwrap(), "-2");
+    assert_eq!(
+        b.search_purchase_parties("Customer", 10).unwrap()[0].party_id,
+        party,
+        "the linked customer party is ensured with its stable id"
+    );
+    let loaded = b.load_sale_document(document).unwrap().unwrap();
+    assert_eq!(loaded.document.capture.sale_number, "S-E2E");
+    let a_state = a.load_sale_completion_state(document).unwrap().unwrap();
+    let b_state = b.load_sale_completion_state(document).unwrap().unwrap();
+    assert_eq!(a_state.completed_revision, b_state.completed_revision);
+    assert_eq!(
+        (
+            &a_state.total,
+            &a_state.paid,
+            &a_state.balance,
+            &a_state.accounting_status
+        ),
+        (
+            &b_state.total,
+            &b_state.paid,
+            &b_state.balance,
+            &b_state.accounting_status
+        )
+    );
+    assert_eq!(a_state.payments, b_state.payments);
+    assert_eq!(a_state.snapshot, b_state.snapshot);
 }

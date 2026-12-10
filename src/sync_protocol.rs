@@ -25,6 +25,12 @@ pub const KIND_DOCUMENT_CREATE: &str = "document.create";
 pub const KIND_DOCUMENT_EDIT: &str = "document.edit";
 pub const KIND_PURCHASE_COMPLETE: &str = "purchase.complete";
 pub const KIND_PURCHASE_COMPLETED_EDIT: &str = "purchase.completed_edit";
+/// Sale wire kinds mirror the purchase ones; design frozen in
+/// `docs/sale-document-contract.md` § Sync.
+pub const KIND_SALE_DOCUMENT_CREATE: &str = "sale.document.create";
+pub const KIND_SALE_DOCUMENT_EDIT: &str = "sale.document.edit";
+pub const KIND_SALE_COMPLETE: &str = "sale.complete";
+pub const KIND_SALE_COMPLETED_EDIT: &str = "sale.completed_edit";
 
 /// One immutable operation proposed by a device.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,6 +168,21 @@ pub fn wire_kind(pending: &str) -> Option<&'static str> {
     }
 }
 
+/// Maps a stored **sale** pending-operation kind to the sale wire kind.
+///
+/// The sale queue reuses the purchase pending-kind vocabulary
+/// (`create`/`edit`/`complete`/`completed_edit`), so the source table decides
+/// which mapping applies; the two mappings must never be mixed.
+pub fn sale_wire_kind(pending: &str) -> Option<&'static str> {
+    match pending {
+        "create" => Some(KIND_SALE_DOCUMENT_CREATE),
+        "edit" => Some(KIND_SALE_DOCUMENT_EDIT),
+        "complete" => Some(KIND_SALE_COMPLETE),
+        "completed_edit" => Some(KIND_SALE_COMPLETED_EDIT),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,5 +207,31 @@ mod tests {
         assert_eq!(wire_kind("edit"), Some(KIND_DOCUMENT_EDIT));
         assert_eq!(wire_kind("complete"), Some(KIND_PURCHASE_COMPLETE));
         assert_eq!(wire_kind("unknown"), None);
+    }
+
+    #[test]
+    fn sale_wire_kinds_mirror_purchase_vocabulary_without_mixing() {
+        assert_eq!(sale_wire_kind("create"), Some(KIND_SALE_DOCUMENT_CREATE));
+        assert_eq!(sale_wire_kind("edit"), Some(KIND_SALE_DOCUMENT_EDIT));
+        assert_eq!(sale_wire_kind("complete"), Some(KIND_SALE_COMPLETE));
+        assert_eq!(
+            sale_wire_kind("completed_edit"),
+            Some(KIND_SALE_COMPLETED_EDIT)
+        );
+        assert_eq!(sale_wire_kind("unknown"), None);
+        // The same stored kind maps differently per queue: purchase rows map to
+        // purchase kinds, sale rows to sale kinds, never the reverse.
+        assert_ne!(sale_wire_kind("create"), wire_kind("create"));
+        assert_ne!(sale_wire_kind("complete"), wire_kind("complete"));
+
+        let op = SyncOperation {
+            op_id: Uuid::new_v4(),
+            kind: KIND_SALE_COMPLETE.into(),
+            base_hash: None,
+            base_completed_hash: Some("def".into()),
+            payload: json!({"sale": 1}),
+        };
+        let text = serde_json::to_string(&op).unwrap();
+        assert_eq!(serde_json::from_str::<SyncOperation>(&text).unwrap(), op);
     }
 }

@@ -8,10 +8,19 @@
 //! attribution — a registered actor is a foreign-key target, never proof of
 //! authentication.
 //!
-//! Drafts are the only write path implemented here so far: a save prices the
-//! capture through the pure domain module and freezes the result, but writes
-//! no stock effects, no `item_stock` changes, no completions, no payments and
-//! no movement rows. Completion is the only point where stock changes.
+//! Draft saves write no stock effects, no `item_stock` changes, no completions,
+//! no payments and no movement rows. Completion is the only point where stock
+//! changes: [`LocalStore::complete_sale_bill`] mirrors
+//! `complete_purchase_bill` (see [`super::completion`]) with one IMMEDIATE
+//! transaction that appends the revision, reverses the prior completed
+//! revision's stock, posts negative `sale_stock_movements`, voids and
+//! reinserts payments, freezes the completion state, updates the item's
+//! `default_selling_price` when a line rate explicitly changed, allocates an
+//! auto sale number when the capture's text is blank, and records the command
+//! receipt plus pending sync marker. Selling below zero stock is allowed and
+//! only warned about; duplicate sale numbers are advisory and gate on an
+//! explicit confirmation flag. Walk-in sales never create a party: a party is
+//! ensured only when the capture carries an explicit link.
 //!
 //! No raw SQL rows leak into the domain types: readers rebuild
 //! [`crate::sale_document::SaleCapture`] and the frozen
@@ -19,13 +28,18 @@
 //! columns only, and the customer display is read live from the `parties`
 //! table so contact details stay current references, never snapshots.
 
+use std::collections::{BTreeMap, BTreeSet};
+
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::*;
+use crate::purchase_completion::StockEffect;
 use crate::purchase_document::{
     AttributionSnapshot, CompletenessIssue, PartyDisplay, PurchaseAttribution,
 };
+use crate::sale_completion::{CompleteSaleBill, CompleteSaleReceipt, SaleCompletionState};
 use crate::sale_document::{
     SaleCalculationSnapshot, SaleCapture, SaleLineCapture,
     compute_calculation as compute_sale_calculation,
@@ -36,10 +50,20 @@ use crate::sale_document::{
 /// unchanged.
 const SALE_SEQUENCE_COUNTER_NAME: &str = "sale_operation";
 
+/// Dedicated database-local counter for auto-allocated sale numbers. Migration
+/// 0006 seeds only the operation counter; this row is created lazily by the
+/// first completion that needs it, inside the completion transaction, so a
+/// rolled-back allocation leaves no row and no consumed number behind.
+const SALE_NUMBER_COUNTER_NAME: &str = "sale_number";
+
 /// Marker stored on each serialized sale pending operation. Deliberately
 /// separate from the purchase marker so the two seams can evolve
-/// independently; no wire protocol consumes it yet.
+/// independently; the draft sync phase consumes it.
 pub const SALE_PENDING_OPERATION_SCHEMA: &str = "sale_document.v1";
+
+/// Marker stored on each serialized sale **completion** pending operation,
+/// mirroring the purchase `purchase_completion.v1` marker.
+pub const SALE_COMPLETION_PENDING_OPERATION_SCHEMA: &str = "sale_completion.v1";
 
 // ---------------------------------------------------------------------------
 // Save request / receipt
@@ -976,6 +1000,411 @@ impl LocalStore {
         }
         Ok(results)
     }
+
+    /// Frozen completion state of the last completed revision, or `None`
+    /// while the document has never been completed.
+    pub fn load_sale_completion_state(
+        &self,
+        document: Uuid,
+    ) -> Result<Option<SaleCompletionState>, StorageError> {
+        sale_completion_state(&self.connection, document)
+    }
+
+    /// Completes one sale bill in a single immediate transaction: appends the
+    /// revision, posts stock, payments, the frozen completion state and the
+    /// command receipt atomically. See [`Self::complete_sale_bill_in_tx`].
+    pub fn complete_sale_bill(
+        &mut self,
+        request: CompleteSaleBill,
+    ) -> Result<CompleteSaleReceipt, StorageError> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let receipt = Self::complete_sale_bill_in_tx(&transaction, request)?;
+        transaction.commit()?;
+        Ok(receipt)
+    }
+
+    /// Shared completion seam: the caller owns the encompassing transaction,
+    /// so sync apply can wrap catalog ensure + completion + seen marker
+    /// atomically. Mirrors `complete_purchase_bill_in_tx` minus everything
+    /// GST-specific, with three sale-specific behaviors:
+    ///
+    /// * a blank capture sale number is auto-allocated from the dedicated
+    ///   `sale_number` counter row before the duplicate check; a rolled-back
+    ///   completion returns the number, and a replayed command returns the
+    ///   stored receipt (the idempotency canonical is the raw pre-allocation
+    ///   request, so an unchanged retry with a blank number replays);
+    /// * the queued pending operation carries the *allocated* number (and the
+    ///   normalized bill date), so every replica applies the same sale number
+    ///   instead of allocating its own;
+    /// * no party is ever created here: a linked `customer_party_id` must
+    ///   already exist, and a walk-in sale stays party-less.
+    pub(super) fn complete_sale_bill_in_tx(
+        transaction: &Transaction<'_>,
+        mut request: CompleteSaleBill,
+    ) -> Result<CompleteSaleReceipt, StorageError> {
+        // Idempotency canonical is the raw incoming request: any mutation
+        // (auto sale number, date normalization) happens after this point, so
+        // an unchanged retry with a blank sale number replays the stored
+        // receipt instead of allocating a second number.
+        let canonical = serde_json::to_string(&request)?;
+        let replay: Option<(String, String)> = transaction.query_row(
+            "SELECT request_canonical, receipt_json FROM sale_completion_commands WHERE command_id = ?1",
+            [request.command_id.to_string()], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?;
+        if let Some((previous, receipt)) = replay {
+            return if previous == canonical {
+                Ok(serde_json::from_str(&receipt)?)
+            } else {
+                Err(StorageError::CommandReused {
+                    command_id: request.command_id,
+                })
+            };
+        }
+        if transaction
+            .query_row(
+                "SELECT 1 FROM sale_commands WHERE command_id = ?1",
+                [request.command_id.to_string()],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some()
+        {
+            return Err(StorageError::CommandReused {
+                command_id: request.command_id,
+            });
+        }
+        if request.command_id.is_nil()
+            || request.document_id != request.capture.document_id
+            || request.expected_revision < 0
+            || request.expected_completed_revision < 0
+        {
+            return Err(sale_invalid("completion identity/revision is invalid"));
+        }
+        request.capture.validate()?;
+        if let Some(date) = crate::purchase_date::normalize(&request.capture.bill_date)
+            .map_err(|error| sale_invalid(format!("Bill date: {error}")))?
+        {
+            request.capture.bill_date = date;
+        }
+        let snapshot = compute_sale_calculation(&request.capture).map_err(|issues| {
+            sale_invalid(
+                issues
+                    .iter()
+                    .map(|issue| format!("{}: {}", issue.field, issue.message))
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            )
+        })?;
+        let current: Option<(i64, Option<i64>)> = transaction.query_row(
+            "SELECT current_revision, current_completed_revision FROM sale_documents WHERE id = ?1",
+            [request.document_id.to_string()], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?;
+        let actual_revision = current.map(|value| value.0).unwrap_or(0);
+        let actual_completed = current.and_then(|value| value.1).unwrap_or(0);
+        if actual_revision != request.expected_revision {
+            return Err(StorageError::StaleRevision {
+                document_id: request.document_id,
+                expected_revision: request.expected_revision,
+                current_revision: actual_revision,
+            });
+        }
+        if actual_completed != request.expected_completed_revision {
+            return Err(StorageError::StaleCompletion {
+                expected_completed_revision: request.expected_completed_revision,
+                current_completed_revision: actual_completed,
+            });
+        }
+        // A party is linked or created only by an explicit user action; the
+        // completion never mints one. A linked id must already exist, and a
+        // walk-in capture stays party-less.
+        if let Some(party_id) = request.capture.customer.party_id {
+            ensure_party_exists(transaction, party_id)?;
+        }
+        for line in &request.capture.lines {
+            let item = line.item_id.ok_or_else(|| {
+                sale_invalid(format!(
+                    "Item #{} ({}) is not linked; use Add item first or pick the catalog item for this row",
+                    line.seq, line.item_name
+                ))
+            })?;
+            ensure_item_exists(transaction, item)?;
+        }
+        // Auto-allocate the sale number when the capture text is blank. The
+        // counter row is seeded inside this transaction, so the allocation is
+        // rollback-safe and replayed commands never consume a number.
+        if request.capture.sale_number.trim().is_empty() {
+            transaction.execute(
+                "INSERT INTO sale_sequence_counters(counter_name, next_value) VALUES (?1, 1)
+                 ON CONFLICT(counter_name) DO NOTHING",
+                [SALE_NUMBER_COUNTER_NAME],
+            )?;
+            let next: i64 = transaction.query_row(
+                "SELECT next_value FROM sale_sequence_counters WHERE counter_name = ?1",
+                [SALE_NUMBER_COUNTER_NAME],
+                |row| row.get(0),
+            )?;
+            transaction.execute(
+                "UPDATE sale_sequence_counters SET next_value = next_value + 1
+                 WHERE counter_name = ?1",
+                [SALE_NUMBER_COUNTER_NAME],
+            )?;
+            request.capture.sale_number = next.to_string();
+        }
+        let duplicate_warnings = duplicate_sale_number_warnings(
+            transaction,
+            request.document_id,
+            &request.capture.sale_number,
+        )?;
+        if !duplicate_warnings.is_empty() && !request.allow_duplicate_sale_number {
+            return Err(StorageError::DuplicateInvoiceConfirmationRequired {
+                warnings: duplicate_warnings,
+            });
+        }
+        let old_state = sale_completion_state(transaction, request.document_id)?;
+        let old_capture = if actual_completed > 0 {
+            Some(load_sale_capture(
+                transaction,
+                request.document_id,
+                actual_completed,
+            )?)
+        } else {
+            None
+        };
+        let total = parse_decimal(&snapshot.bill.payable)?;
+        let mut paid = Decimal::ZERO;
+        let mut payment_ids = BTreeSet::new();
+        let mut payments = request.payments.clone();
+        for payment in &mut payments {
+            if payment.payment_id.is_nil()
+                || !payment_ids.insert(payment.payment_id)
+                || payment.method.trim().is_empty()
+            {
+                return Err(sale_invalid(
+                    "Payment IDs must be unique and each payment needs a method",
+                ));
+            }
+            let amount = parse_money(&payment.amount)?;
+            if amount <= Decimal::ZERO {
+                return Err(sale_invalid(
+                    "Payment amount must be greater than zero; remove the row to record unpaid",
+                ));
+            }
+            paid = checked_add(paid, amount)?;
+            payment.amount = canonical_text(amount);
+            let owner: Option<String> = transaction
+                .query_row(
+                    "SELECT document_id FROM sale_payments WHERE payment_id = ?1",
+                    [payment.payment_id.to_string()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if owner.is_some_and(|owner| owner != request.document_id.to_string()) {
+                return Err(sale_invalid("Payment belongs to another sale"));
+            }
+        }
+        if paid > total {
+            return Err(sale_invalid("Total paid cannot exceed bill payable"));
+        }
+        let balance = checked_sub(total, paid)?;
+        let new_quantities = sale_quantities(&request.capture, &snapshot)?;
+        let old_quantities = match (&old_capture, &old_state) {
+            (Some(capture), Some(state)) => sale_quantities(capture, &state.snapshot)?,
+            (None, None) => BTreeMap::new(),
+            _ => {
+                return Err(StorageError::CorruptDocument(
+                    "completed revision/state mismatch",
+                ));
+            }
+        };
+
+        let now = now_ms();
+        let appended = Self::save_sale_capture_in_tx(
+            &transaction,
+            SaveSaleCapture {
+                command_id: request.command_id,
+                expected_revision: request.expected_revision,
+                capture: request.capture.clone(),
+                attribution: request.attribution.clone(),
+            },
+        )?;
+        let revision = appended.revision;
+        let document = request.document_id.to_string();
+        // Replace ONLY the just-appended audit group with last-completed-based changes.
+        transaction.execute(
+            "DELETE FROM sale_document_changes WHERE document_id = ?1 AND revision = ?2",
+            params![document, revision],
+        )?;
+        for change in sale_document_changes(old_capture.as_ref(), &request.capture) {
+            insert_sale_change(&transaction, request.document_id, revision, &change)?;
+        }
+        insert_sale_change(
+            &transaction,
+            request.document_id,
+            revision,
+            &SaleDocumentChange {
+                scope: SaleChangeScope::Document,
+                line_id: None,
+                field: "base_completed_revision".into(),
+                before: Some(actual_completed.to_string()),
+                after: Some(revision.to_string()),
+            },
+        )?;
+        let old_payments = old_state.as_ref().map(|state| &state.payments);
+        if old_payments != Some(&payments) {
+            insert_sale_change(
+                &transaction,
+                request.document_id,
+                revision,
+                &SaleDocumentChange {
+                    scope: SaleChangeScope::Document,
+                    line_id: None,
+                    field: "payments".into(),
+                    before: old_payments.map(serde_json::to_string).transpose()?,
+                    after: Some(serde_json::to_string(&payments)?),
+                },
+            )?;
+        }
+        // Stock deltas: reverse the prior completed revision's sold
+        // quantities, then subtract the current ones. Deltas are stored
+        // NEGATIVE for sales so a re-completion applies only the difference.
+        // Selling below zero stock is allowed and only warned about.
+        let mut effects = Vec::new();
+        let mut notices = Vec::new();
+        let items: BTreeSet<Uuid> = old_quantities
+            .keys()
+            .chain(new_quantities.keys())
+            .copied()
+            .collect();
+        for item in items {
+            let delta = checked_sub(
+                old_quantities.get(&item).copied().unwrap_or(Decimal::ZERO),
+                new_quantities.get(&item).copied().unwrap_or(Decimal::ZERO),
+            )?;
+            if delta == Decimal::ZERO {
+                continue;
+            }
+            let quantity = checked_add(sale_stock_quantity(&transaction, item)?, delta)?;
+            transaction.execute("INSERT INTO item_stock(item_id, quantity, updated_at_ms) VALUES (?1,?2,?3)
+                ON CONFLICT(item_id) DO UPDATE SET quantity=excluded.quantity, updated_at_ms=excluded.updated_at_ms", params![item.to_string(), canonical_text(quantity), now])?;
+            transaction.execute("INSERT INTO sale_stock_movements(document_id,revision,item_id,quantity_delta) VALUES (?1,?2,?3,?4)", params![document,revision,item.to_string(),canonical_text(delta)])?;
+            if quantity < Decimal::ZERO {
+                notices.push(format!(
+                    "Item {item} has negative stock {} after this sale",
+                    canonical_text(quantity)
+                ));
+            }
+            effects.push(StockEffect {
+                item_id: item,
+                quantity_delta: canonical_text(delta),
+                quantity_after: canonical_text(quantity),
+            });
+        }
+        // Bill-level payments replace the active set (void + reinsert),
+        // mirroring purchase_payments exactly.
+        transaction.execute("UPDATE sale_payments SET status='voided', updated_revision=?2 WHERE document_id=?1 AND status='active'", params![document,revision])?;
+        for payment in &payments {
+            transaction.execute("INSERT INTO sale_payments(payment_id,document_id,method,amount,reference,status,created_revision,updated_revision)
+                VALUES (?1,?2,?3,?4,?5,'active',?6,?6) ON CONFLICT(payment_id) DO UPDATE SET
+                method=excluded.method,amount=excluded.amount,reference=excluded.reference,status='active',updated_revision=excluded.updated_revision",
+                params![payment.payment_id.to_string(),document,payment.method,payment.amount,payment.reference,revision])?;
+        }
+        // Sale completions update the item's selling-price default only when
+        // a line's rate was explicitly entered; the highest sequence
+        // containing a nonblank rate wins independently per item. MRP and HSN
+        // are display/reference facts on sales and are never updated here.
+        let mut ordered = request.capture.lines.iter().collect::<Vec<_>>();
+        ordered.sort_by_key(|line| line.seq);
+        let mut defaults: BTreeMap<Uuid, Decimal> = BTreeMap::new();
+        for line in ordered {
+            if !line.selling_price.trim().is_empty() {
+                defaults.insert(line.item_id.unwrap(), parse_decimal(&line.selling_price)?);
+            }
+        }
+        for (item, value) in defaults {
+            let after = canonical_text(value);
+            // The item row always exists (ensured above); the default itself
+            // may be NULL, so the closure reads an Option directly.
+            let before: Option<String> = transaction.query_row(
+                "SELECT default_selling_price FROM items WHERE id=?1",
+                [item.to_string()],
+                |row| row.get(0),
+            )?;
+            // Compare numerically so a canonical stored default ("140") and an
+            // explicitly re-entered equivalent ("140.00") are not a change.
+            let unchanged = before
+                .as_deref()
+                .and_then(|text| Decimal::from_str_exact(text.trim()).ok())
+                .is_some_and(|stored| stored == value);
+            if unchanged {
+                continue;
+            }
+            transaction.execute("UPDATE items SET default_selling_price=?2,revision=revision+1,updated_at_ms=?3,updated_by_user_id=?4 WHERE id=?1",
+                params![item.to_string(),after,now,request.attribution.user_id.map(|id| id.to_string())])?;
+            insert_sale_change(
+                &transaction,
+                request.document_id,
+                revision,
+                &SaleDocumentChange {
+                    scope: SaleChangeScope::Document,
+                    line_id: None,
+                    field: format!("item_defaults:{item}"),
+                    before: before.clone(),
+                    after: Some(after),
+                },
+            )?;
+        }
+        let state = SaleCompletionState {
+            completed_revision: revision,
+            completed_at_ms: now,
+            snapshot: snapshot.clone(),
+            total: canonical_text(total),
+            paid: canonical_text(paid),
+            balance: canonical_text(balance),
+            accounting_status: "pending".into(),
+            payments: payments.clone(),
+        };
+        transaction.execute("INSERT INTO sale_completions(document_id,revision,base_completed_revision,customer_party_id,sale_number,state_json,completed_at_ms) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            params![document,revision,if actual_completed == 0 { None } else { Some(actual_completed) },request.capture.customer.party_id.map(|id| id.to_string()),request.capture.sale_number.as_str(),serde_json::to_string(&state)?,now])?;
+        transaction.execute(
+            "UPDATE sale_documents SET current_completed_revision=?2 WHERE id=?1",
+            params![document, revision],
+        )?;
+        let receipt = CompleteSaleReceipt {
+            command_id: request.command_id,
+            document_id: request.document_id,
+            revision,
+            parent_revision: appended.parent_revision,
+            completed_revision: revision,
+            total: state.total,
+            paid: state.paid,
+            balance: state.balance,
+            accounting_status: state.accounting_status,
+            snapshot,
+            payments,
+            duplicate_sale_number_warnings: duplicate_warnings,
+            warnings: notices,
+            stock_effects: effects,
+            sale_number: request.capture.sale_number.clone(),
+            local_sequence: appended.local_sequence,
+            // No party is created by the completion itself, so this is always
+            // false from this seam; remote replicas create parties in the
+            // catalog-ensure step, not in the completion.
+            customer_party_id: request.capture.customer.party_id,
+            customer_created: false,
+        };
+        let receipt_json = serde_json::to_string(&receipt)?;
+        transaction.execute("INSERT INTO sale_completion_commands(command_id,document_id,request_canonical,receipt_json,created_at_ms) VALUES (?1,?2,?3,?4,?5)",params![request.command_id.to_string(),document,canonical.as_str(),receipt_json.as_str(),now])?;
+        // The queued payload carries the allocated sale number and the
+        // normalized bill date so every replica applies the same sale number
+        // rather than allocating its own; the idempotency canonical above
+        // stays the raw pre-allocation request for unchanged retries.
+        let applied_request = serde_json::to_string(&request)?;
+        transaction.execute("UPDATE sale_pending_operations SET operation_kind=?2,schema_marker=?5,request_json=?3,result_json=?4 WHERE command_id=?1",
+            params![request.command_id.to_string(),if actual_completed==0 {"complete"} else {"completed_edit"},applied_request.as_str(),receipt_json.as_str(),SALE_COMPLETION_PENDING_OPERATION_SCHEMA])?;
+        Ok(receipt)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1073,10 +1502,153 @@ pub(super) fn sale_revision_from_parts(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Completion helpers (mirror src/storage/completion.rs minus GST)
+// ---------------------------------------------------------------------------
+
+fn sale_invalid(message: impl Into<String>) -> StorageError {
+    StorageError::CompletionValidation(message.into())
+}
+
+fn parse_decimal(raw: &str) -> Result<Decimal, StorageError> {
+    Decimal::from_str_exact(raw.trim()).map_err(|_| sale_invalid("invalid exact decimal"))
+}
+
+fn checked_add(a: Decimal, b: Decimal) -> Result<Decimal, StorageError> {
+    a.checked_add(b)
+        .ok_or_else(|| sale_invalid("amount or quantity overflow"))
+}
+
+fn checked_sub(a: Decimal, b: Decimal) -> Result<Decimal, StorageError> {
+    a.checked_sub(b)
+        .ok_or_else(|| sale_invalid("amount or quantity overflow"))
+}
+
+/// Canonical decimal text: normalized (no trailing zeros) and exactly
+/// round-trippable.
+fn canonical_text(value: Decimal) -> String {
+    value.normalize().to_string()
+}
+
+fn parse_money(raw: &str) -> Result<Decimal, StorageError> {
+    let raw = raw.trim();
+    if raw.is_empty()
+        || !raw
+            .bytes()
+            .all(|ch| ch.is_ascii_digit() || ch == b'.' || ch == b'+')
+    {
+        return Err(sale_invalid("payment must be a nonnegative rupee amount"));
+    }
+    let value = parse_decimal(raw)?;
+    if value < Decimal::ZERO || value.scale() > 2 {
+        return Err(sale_invalid(
+            "payment must be nonnegative with at most two decimals",
+        ));
+    }
+    Ok(value)
+}
+
+/// Frozen completion state of the last completed revision, decoded from the
+/// stored JSON only. `None` while the document has never been completed.
+fn sale_completion_state(
+    connection: &Connection,
+    document: Uuid,
+) -> Result<Option<SaleCompletionState>, StorageError> {
+    let raw: Option<String> = connection
+        .query_row(
+            "SELECT c.state_json FROM sale_documents d JOIN sale_completions c
+         ON c.document_id = d.id AND c.revision = d.current_completed_revision WHERE d.id = ?1",
+            [document.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    raw.map(|raw| serde_json::from_str(&raw).map_err(StorageError::from))
+        .transpose()
+}
+
+/// Per-item sold quantities from the capture and its frozen snapshot. Every
+/// line must be linked to a catalog item; the frozen quantity text is the
+/// source of truth, never recomputed.
+fn sale_quantities(
+    capture: &SaleCapture,
+    snapshot: &SaleCalculationSnapshot,
+) -> Result<BTreeMap<Uuid, Decimal>, StorageError> {
+    let mut result = BTreeMap::new();
+    for line in &capture.lines {
+        let item = line.item_id.ok_or_else(|| {
+            sale_invalid(format!(
+                "Item #{} ({}) must be linked to the catalog; use Add item first or pick the catalog item for this row",
+                line.seq, line.item_name
+            ))
+        })?;
+        let frozen = snapshot
+            .lines
+            .iter()
+            .find(|value| value.line_id == line.line_id)
+            .ok_or(StorageError::CorruptDocument(
+                "frozen line quantity is missing",
+            ))?;
+        let total = checked_add(
+            result.get(&item).copied().unwrap_or(Decimal::ZERO),
+            parse_decimal(&frozen.quantity)?,
+        )?;
+        result.insert(item, total);
+    }
+    Ok(result)
+}
+
+fn sale_stock_quantity(connection: &Connection, item: Uuid) -> Result<Decimal, StorageError> {
+    let raw: Option<String> = connection
+        .query_row(
+            "SELECT quantity FROM item_stock WHERE item_id = ?1",
+            [item.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    raw.as_deref()
+        .map(parse_decimal)
+        .transpose()
+        .map(|value| value.unwrap_or(Decimal::ZERO))
+}
+
+/// Advisory duplicate sale-number warnings, mirroring the purchase
+/// duplicate-invoice check over the typed document table (sales have no
+/// legacy table). Both the stored value and the query are trimmed before the
+/// case-insensitive comparison, while the raw capture keeps its original
+/// text; blank numbers never warn.
+fn duplicate_sale_number_warnings(
+    connection: &Connection,
+    document_id: Uuid,
+    sale_number: &str,
+) -> Result<Vec<String>, StorageError> {
+    let sale_number = sale_number.trim();
+    if sale_number.is_empty() {
+        return Ok(Vec::new());
+    }
+    let total: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM sale_documents
+         WHERE id <> ?1 AND trim(sale_number) <> ''
+           AND trim(sale_number) = ?2 COLLATE NOCASE",
+        params![document_id.to_string(), sale_number],
+        |row| row.get(0),
+    )?;
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+    Ok(vec![format!(
+        "{total} other saved sale(s) already use sale number {sale_number:?}; duplicates are allowed but may need review"
+    )])
+}
+
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
+    use crate::purchase_completion::CompletePurchaseBill;
     use crate::purchase_document::IdentityResolution;
+    use crate::purchase_document::capture_from_ui_snapshot as capture_purchase_from_ui_snapshot;
+    use crate::sale_completion::SalePaymentInput;
     use crate::sale_document::capture_from_ui_snapshot;
     use rusqlite::params;
     use serde_json::json;
@@ -2008,5 +2580,855 @@ mod tests {
             Err(StorageError::CorruptDocument("capture is not valid JSON")) => {}
             other => panic!("expected corrupt capture error, got {other:?}"),
         }
+    }
+
+    // -----------------------------------------------------------------
+    // Completion (Phase 4)
+    // -----------------------------------------------------------------
+
+    /// Direct catalog insert for completion tests; no Add-command flow here.
+    fn insert_sale_item(store: &LocalStore, name: &str, default_price: Option<&str>) -> Uuid {
+        let item_id = Uuid::new_v4();
+        store
+            .connection
+            .execute(
+                "INSERT INTO items (id, name, default_selling_price, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, 1, 1)",
+                params![item_id.to_string(), name, default_price],
+            )
+            .unwrap();
+        item_id
+    }
+
+    fn seed_stock(store: &LocalStore, item_id: Uuid, quantity: &str) {
+        store
+            .connection
+            .execute(
+                "INSERT INTO item_stock (item_id, quantity, updated_at_ms) VALUES (?1, ?2, 1)
+                 ON CONFLICT(item_id) DO UPDATE SET quantity = excluded.quantity",
+                params![item_id.to_string(), quantity],
+            )
+            .unwrap();
+    }
+
+    fn stock_of(store: &LocalStore, item_id: Uuid) -> String {
+        store.item_stock_quantity(item_id).unwrap()
+    }
+
+    fn scalar(store: &LocalStore, sql: &str) -> i64 {
+        store
+            .connection
+            .query_row(sql, [], |row| row.get(0))
+            .unwrap()
+    }
+
+    fn sale_completion_request(
+        document_id: Uuid,
+        sale_number: &str,
+        item_id: Uuid,
+        quantity: &str,
+        rate: &str,
+    ) -> CompleteSaleBill {
+        let mut capture = sale_fixture(document_id, sale_number, "North Books");
+        capture.lines[0].item_id = Some(item_id);
+        capture.lines[0].identity_resolution = IdentityResolution::ExactBarcode;
+        capture.lines[0].quantity = quantity.to_owned();
+        capture.lines[0].selling_price = rate.to_owned();
+        CompleteSaleBill {
+            command_id: Uuid::new_v4(),
+            document_id,
+            expected_revision: 0,
+            expected_completed_revision: 0,
+            capture,
+            attribution: PurchaseAttribution {
+                user_id: None,
+                device_id: None,
+                client_ip: None,
+            },
+            payments: vec![],
+            allow_duplicate_sale_number: false,
+        }
+    }
+
+    #[test]
+    fn sale_completion_decrements_stock_exactly_and_replays_idempotently() {
+        let mut store = LocalStore::in_memory().unwrap();
+        let item_id = insert_sale_item(&store, "Class 8 Mathematics", None);
+        seed_stock(&store, item_id, "7");
+        let document_id = Uuid::new_v4();
+        let mut request = sale_completion_request(document_id, "S-100", item_id, "3", "50");
+        request.payments = vec![SalePaymentInput {
+            payment_id: Uuid::new_v4(),
+            method: "Cash".into(),
+            amount: "100".into(),
+            reference: "receipt".into(),
+        }];
+
+        let receipt = store.complete_sale_bill(request.clone()).unwrap();
+        assert_eq!(
+            (&receipt.total, &receipt.paid, &receipt.balance),
+            (&"150".to_owned(), &"100".to_owned(), &"50".to_owned())
+        );
+        assert_eq!(receipt.accounting_status, "pending");
+        assert_eq!(receipt.sale_number, "S-100");
+        assert_eq!(receipt.revision, 1);
+        assert_eq!(receipt.parent_revision, None);
+        assert_eq!(receipt.completed_revision, 1);
+        assert_eq!(receipt.customer_party_id, None);
+        assert!(!receipt.customer_created);
+        assert!(receipt.duplicate_sale_number_warnings.is_empty());
+        assert!(receipt.warnings.is_empty(), "stock stayed positive");
+        assert_eq!(receipt.stock_effects.len(), 1);
+        assert_eq!(receipt.stock_effects[0].item_id, item_id);
+        assert_eq!(receipt.stock_effects[0].quantity_delta, "-3");
+        assert_eq!(receipt.stock_effects[0].quantity_after, "4");
+        assert_eq!(stock_of(&store, item_id), "4");
+
+        // Frozen state, document flip, negative movement row, active payment.
+        let (completed_revision, stored_number): (Option<i64>, String) = store
+            .connection
+            .query_row(
+                "SELECT current_completed_revision, sale_number FROM sale_documents WHERE id = ?1",
+                [document_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(completed_revision, Some(1));
+        assert_eq!(stored_number, "S-100");
+        let (delta, base): (String, Option<i64>) = store
+            .connection
+            .query_row(
+                "SELECT quantity_delta, base_completed_revision FROM sale_completions
+                 JOIN sale_stock_movements USING (document_id, revision)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(delta, "-3", "sale movements are stored negative");
+        assert_eq!(base, None, "first completion has no base");
+        let payment: (String, String) = store
+            .connection
+            .query_row("SELECT status, amount FROM sale_payments", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(payment, ("active".to_owned(), "100".to_owned()));
+        let state = store
+            .load_sale_completion_state(document_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.total, "150");
+        assert_eq!(state.paid, "100");
+        assert_eq!(state.balance, "50");
+        assert_eq!(state.payments.len(), 1);
+        assert_eq!(state.snapshot.bill.payable, "150");
+
+        // Replay returns the identical receipt without a second stock effect.
+        let replay = store.complete_sale_bill(request).unwrap();
+        assert_eq!(replay, receipt);
+        assert_eq!(stock_of(&store, item_id), "4");
+        assert_eq!(
+            scalar(&store, "SELECT COUNT(*) FROM sale_stock_movements"),
+            1
+        );
+        assert_eq!(scalar(&store, "SELECT COUNT(*) FROM sale_completions"), 1);
+        assert_eq!(
+            scalar(&store, "SELECT COUNT(*) FROM sale_completion_commands"),
+            1
+        );
+        assert_eq!(scalar(&store, "SELECT COUNT(*) FROM sale_payments"), 1);
+    }
+
+    #[test]
+    fn sale_selling_below_zero_is_allowed_and_names_the_item() {
+        let mut store = LocalStore::in_memory().unwrap();
+        let item_id = insert_sale_item(&store, "Notebook", None);
+        seed_stock(&store, item_id, "1");
+
+        let request = sale_completion_request(Uuid::new_v4(), "S-NEG", item_id, "3", "10");
+        let receipt = store.complete_sale_bill(request).unwrap();
+        assert_eq!(stock_of(&store, item_id), "-2");
+        assert_eq!(
+            receipt.warnings,
+            vec![format!(
+                "Item {item_id} has negative stock -2 after this sale"
+            )]
+        );
+        assert_eq!(receipt.stock_effects[0].quantity_after, "-2");
+        assert_eq!(receipt.stock_effects[0].quantity_delta, "-3");
+
+        // A fully negative start is legal too and never blocks completion.
+        let second = sale_completion_request(Uuid::new_v4(), "S-NEG-2", item_id, "2", "10");
+        let receipt = store.complete_sale_bill(second).unwrap();
+        assert_eq!(stock_of(&store, item_id), "-4");
+        assert_eq!(
+            receipt.warnings,
+            vec![format!(
+                "Item {item_id} has negative stock -4 after this sale"
+            )]
+        );
+    }
+
+    #[test]
+    fn sale_duplicate_number_requires_explicit_confirmation_and_lists_a_warning() {
+        let mut store = LocalStore::in_memory().unwrap();
+        let item_id = insert_sale_item(&store, "Notebook", None);
+        seed_stock(&store, item_id, "5");
+
+        store
+            .complete_sale_bill(sale_completion_request(
+                Uuid::new_v4(),
+                "S-DUP",
+                item_id,
+                "1",
+                "10",
+            ))
+            .unwrap();
+
+        // A case-insensitive repeat needs the explicit confirmation flag; the
+        // blocked attempt leaves no effects behind.
+        let mut duplicate = sale_completion_request(Uuid::new_v4(), "s-dup", item_id, "2", "10");
+        match store.complete_sale_bill(duplicate.clone()) {
+            Err(StorageError::DuplicateInvoiceConfirmationRequired { warnings }) => {
+                assert_eq!(warnings.len(), 1);
+                assert!(
+                    warnings[0].contains("1 other saved sale(s) already use sale number"),
+                    "unexpected warning: {}",
+                    warnings[0]
+                );
+            }
+            other => panic!("expected duplicate confirmation error, got {other:?}"),
+        }
+        assert_eq!(stock_of(&store, item_id), "4");
+        assert_eq!(scalar(&store, "SELECT COUNT(*) FROM sale_documents"), 1);
+        assert_eq!(scalar(&store, "SELECT COUNT(*) FROM sale_payments"), 0);
+
+        duplicate.allow_duplicate_sale_number = true;
+        let receipt = store.complete_sale_bill(duplicate).unwrap();
+        assert_eq!(receipt.duplicate_sale_number_warnings.len(), 1);
+        assert_eq!(stock_of(&store, item_id), "2");
+
+        // Blank numbers auto-allocate and never warn against each other. The
+        // counter is untouched by the "S-DUP" completion (user text), so the
+        // first allocation is "1".
+        for expected in ["1", "2"] {
+            let receipt = store
+                .complete_sale_bill(sale_completion_request(
+                    Uuid::new_v4(),
+                    "",
+                    item_id,
+                    "1",
+                    "10",
+                ))
+                .unwrap();
+            assert_eq!(receipt.sale_number, expected);
+            assert!(receipt.duplicate_sale_number_warnings.is_empty());
+        }
+    }
+
+    #[test]
+    fn sale_completion_rejects_stale_revisions_and_reused_commands() {
+        let mut store = LocalStore::in_memory().unwrap();
+        let item_id = insert_sale_item(&store, "Notebook", None);
+        seed_stock(&store, item_id, "5");
+        let document_id = Uuid::new_v4();
+        let request = sale_completion_request(document_id, "S-STALE", item_id, "1", "10");
+        store.complete_sale_bill(request.clone()).unwrap();
+        assert_eq!(stock_of(&store, item_id), "4");
+
+        // Same revision after completion: stale, with the current revision.
+        let mut stale_revision = request.clone();
+        stale_revision.command_id = Uuid::new_v4();
+        match store.complete_sale_bill(stale_revision) {
+            Err(StorageError::StaleRevision {
+                document_id: reported,
+                expected_revision: 0,
+                current_revision: 1,
+            }) => assert_eq!(reported, document_id),
+            other => panic!("expected stale revision, got {other:?}"),
+        }
+        // Current revision but stale completed revision.
+        let mut stale_completion = request.clone();
+        stale_completion.command_id = Uuid::new_v4();
+        stale_completion.expected_revision = 1;
+        match store.complete_sale_bill(stale_completion) {
+            Err(StorageError::StaleCompletion {
+                expected_completed_revision: 0,
+                current_completed_revision: 1,
+            }) => {}
+            other => panic!("expected stale completion, got {other:?}"),
+        }
+
+        // A completion command id consumed by a draft save is rejected.
+        let mut edited = request.clone();
+        edited.command_id = Uuid::new_v4();
+        edited.expected_revision = 1;
+        edited.expected_completed_revision = 1;
+        let mut draft_capture = edited.capture.clone();
+        draft_capture.lines[0].quantity = "2".to_owned();
+        let draft_command = edited.command_id;
+        store
+            .save_sale_capture(SaveSaleCapture {
+                command_id: draft_command,
+                expected_revision: 1,
+                capture: draft_capture,
+                attribution: edited.attribution.clone(),
+            })
+            .unwrap();
+        match store.complete_sale_bill(edited) {
+            Err(StorageError::CommandReused { command_id }) => {
+                assert_eq!(command_id, draft_command)
+            }
+            other => panic!("expected CommandReused, got {other:?}"),
+        }
+
+        // Broken identity inputs are named before any state is touched.
+        let mut nil = sale_completion_request(Uuid::new_v4(), "S-NIL", item_id, "1", "10");
+        nil.command_id = Uuid::nil();
+        match store.complete_sale_bill(nil) {
+            Err(StorageError::CompletionValidation(message)) => {
+                assert_eq!(message, "completion identity/revision is invalid");
+            }
+            other => panic!("expected invalid identity rejection, got {other:?}"),
+        }
+        let mut mismatched =
+            sale_completion_request(Uuid::new_v4(), "S-MISMATCH", item_id, "1", "10");
+        mismatched.document_id = Uuid::new_v4();
+        match store.complete_sale_bill(mismatched) {
+            Err(StorageError::CompletionValidation(message)) => {
+                assert_eq!(message, "completion identity/revision is invalid");
+            }
+            other => panic!("expected identity mismatch rejection, got {other:?}"),
+        }
+
+        // Invalid payments leave no effects.
+        let mut bad_payment = request.clone();
+        bad_payment.command_id = Uuid::new_v4();
+        bad_payment.expected_revision = 1;
+        bad_payment.expected_completed_revision = 1;
+        for amount in ["-1", "0", "1.001", "999", "NaN"] {
+            bad_payment.payments = vec![SalePaymentInput {
+                payment_id: Uuid::new_v4(),
+                method: "Cash".into(),
+                amount: amount.into(),
+                reference: String::new(),
+            }];
+            assert!(
+                store.complete_sale_bill(bad_payment.clone()).is_err(),
+                "{amount}"
+            );
+        }
+        assert_eq!(stock_of(&store, item_id), "4");
+        // The cross-kind draft save above appended revision 2.
+        assert_eq!(
+            scalar(&store, "SELECT COUNT(*) FROM sale_document_revisions"),
+            2
+        );
+    }
+
+    #[test]
+    fn sale_recompletion_after_edit_applies_only_the_difference() {
+        let mut store = LocalStore::in_memory().unwrap();
+        let item_a = insert_sale_item(&store, "Book A", None);
+        let item_b = insert_sale_item(&store, "Book B", None);
+        seed_stock(&store, item_a, "10");
+        seed_stock(&store, item_b, "10");
+
+        let document_id = Uuid::new_v4();
+        let mut request = sale_completion_request(document_id, "S-RE", item_a, "2", "50");
+        let mut second_line = request.capture.lines[0].clone();
+        second_line.line_id = Uuid::new_v4();
+        second_line.seq = 2;
+        second_line.item_id = Some(item_b);
+        second_line.item_name = "Book B".into();
+        second_line.quantity = "3".to_owned();
+        second_line.selling_price = "20".to_owned();
+        request.capture.lines.push(second_line);
+        let first = store.complete_sale_bill(request.clone()).unwrap();
+        assert_eq!(stock_of(&store, item_a), "8");
+        assert_eq!(stock_of(&store, item_b), "7");
+
+        // Draft edit after completion: removes item B's line. Drafts never
+        // touch stock.
+        let mut edited = request.clone();
+        edited.capture.lines.remove(1);
+        let draft = store
+            .save_sale_capture(SaveSaleCapture {
+                command_id: Uuid::new_v4(),
+                expected_revision: 1,
+                capture: edited.capture.clone(),
+                attribution: edited.attribution.clone(),
+            })
+            .unwrap();
+        assert_eq!(stock_of(&store, item_b), "7", "drafts never touch stock");
+
+        let mut completion = edited;
+        completion.command_id = Uuid::new_v4();
+        completion.expected_revision = draft.revision;
+        completion.expected_completed_revision = 1;
+        let second = store.complete_sale_bill(completion).unwrap();
+        assert_eq!(second.stock_effects.len(), 1, "item A delta is zero");
+        assert_eq!(second.stock_effects[0].item_id, item_b);
+        assert_eq!(second.stock_effects[0].quantity_delta, "3", "pure reversal");
+        assert_eq!(second.stock_effects[0].quantity_after, "10");
+        assert_eq!(stock_of(&store, item_a), "8");
+        assert_eq!(stock_of(&store, item_b), "10");
+        assert_eq!(second.completed_revision, 3, "the draft edit is revision 2");
+        assert_eq!(second.parent_revision, Some(2));
+
+        // The first completed revision stays frozen: it stores exactly the
+        // originally applied capture (both lines, raw text).
+        let frozen = store.load_sale_revision(document_id, 1).unwrap().unwrap();
+        assert_eq!(frozen.capture, request.capture);
+
+        // The pending operation flips to the completed_edit kind.
+        let (kind, marker): (String, String) = store
+            .connection
+            .query_row(
+                "SELECT operation_kind, schema_marker FROM sale_pending_operations
+                 WHERE command_id = ?1",
+                [second.command_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(kind, "completed_edit");
+        assert_eq!(marker, SALE_COMPLETION_PENDING_OPERATION_SCHEMA);
+        let base: i64 = store
+            .connection
+            .query_row(
+                "SELECT base_completed_revision FROM sale_completions
+                 WHERE document_id = ?1 AND revision = 3",
+                [document_id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(base, 1);
+
+        // Replay of the completed_edit is idempotent, too.
+        let mut replay_request = sale_completion_request(document_id, "S-RE", item_a, "2", "50");
+        replay_request.command_id = second.command_id;
+        let replay_capture = store
+            .load_sale_document(document_id)
+            .unwrap()
+            .unwrap()
+            .document
+            .capture;
+        replay_request.capture = replay_capture;
+        replay_request.expected_revision = 2;
+        replay_request.expected_completed_revision = 1;
+        let replayed = store.complete_sale_bill(replay_request).unwrap();
+        assert_eq!(replayed, second);
+        assert_eq!(stock_of(&store, item_b), "10");
+        assert_eq!(first.local_sequence, 1);
+        assert_eq!(
+            second.local_sequence, 3,
+            "the draft edit consumed sequence 2"
+        );
+    }
+
+    #[test]
+    fn sale_late_failure_rolls_back_stock_payments_completion_and_counter() {
+        let mut store = LocalStore::in_memory().unwrap();
+        let item_id = insert_sale_item(&store, "Notebook", None);
+        seed_stock(&store, item_id, "7");
+        let mut request = sale_completion_request(Uuid::new_v4(), "S-ROLLBACK", item_id, "3", "50");
+        request.payments = vec![SalePaymentInput {
+            payment_id: Uuid::new_v4(),
+            method: "Cash".into(),
+            amount: "50".into(),
+            reference: "receipt".into(),
+        }];
+
+        store
+            .connection
+            .execute_batch(
+                "CREATE TRIGGER fail_sale_completion
+                 BEFORE INSERT ON sale_completion_commands
+                 BEGIN SELECT RAISE(ABORT, 'injected completion failure'); END;",
+            )
+            .unwrap();
+        assert!(store.complete_sale_bill(request.clone()).is_err());
+
+        // Everything rolled back: document, stock, payments, movements,
+        // completion state, pending op, revision, sequences, counter.
+        assert!(
+            store
+                .load_sale_document(request.document_id)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(stock_of(&store, item_id), "7");
+        assert_eq!(
+            scalar(&store, "SELECT COUNT(*) FROM sale_stock_movements"),
+            0
+        );
+        assert_eq!(scalar(&store, "SELECT COUNT(*) FROM sale_payments"), 0);
+        assert_eq!(scalar(&store, "SELECT COUNT(*) FROM sale_completions"), 0);
+        assert_eq!(
+            scalar(&store, "SELECT COUNT(*) FROM sale_completion_commands"),
+            0
+        );
+        assert_eq!(
+            scalar(&store, "SELECT COUNT(*) FROM sale_pending_operations"),
+            0
+        );
+        assert_eq!(
+            scalar(&store, "SELECT COUNT(*) FROM sale_document_revisions"),
+            0
+        );
+        assert_eq!(scalar(&store, "SELECT COUNT(*) FROM sale_commands"), 0);
+        assert_eq!(
+            scalar(&store, "SELECT COUNT(*) FROM sale_document_changes"),
+            0
+        );
+        assert_eq!(
+            scalar(
+                &store,
+                "SELECT COUNT(*) FROM sale_sequence_counters
+                 WHERE counter_name = 'sale_number'"
+            ),
+            0,
+            "the auto-number allocation must roll back with the command"
+        );
+        assert_eq!(
+            scalar(
+                &store,
+                "SELECT next_value FROM sale_sequence_counters
+                 WHERE counter_name = 'sale_operation'"
+            ),
+            1
+        );
+        let default_price: Option<String> = store
+            .connection
+            .query_row(
+                "SELECT default_selling_price FROM items WHERE id = ?1",
+                [item_id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(default_price, None);
+
+        store
+            .connection
+            .execute_batch("DROP TRIGGER fail_sale_completion")
+            .unwrap();
+        let receipt = store.complete_sale_bill(request).unwrap();
+        assert_eq!(receipt.local_sequence, 1, "sequence also rolled back");
+        assert_eq!(receipt.sale_number, "S-ROLLBACK");
+        assert_eq!(stock_of(&store, item_id), "4");
+    }
+
+    #[test]
+    fn sale_blank_number_auto_allocates_sequentially_and_keeps_user_text() {
+        let mut store = LocalStore::in_memory().unwrap();
+        let item_id = insert_sale_item(&store, "Notebook", None);
+        seed_stock(&store, item_id, "9");
+
+        let first = store
+            .complete_sale_bill(sale_completion_request(
+                Uuid::new_v4(),
+                "",
+                item_id,
+                "1",
+                "10",
+            ))
+            .unwrap();
+        let second = store
+            .complete_sale_bill(sale_completion_request(
+                Uuid::new_v4(),
+                "",
+                item_id,
+                "1",
+                "10",
+            ))
+            .unwrap();
+        assert_eq!(first.sale_number, "1");
+        assert_eq!(second.sale_number, "2");
+        let next: i64 = store
+            .connection
+            .query_row(
+                "SELECT next_value FROM sale_sequence_counters WHERE counter_name = 'sale_number'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(next, 3);
+
+        // Non-blank text is kept verbatim, whitespace included.
+        let explicit = store
+            .complete_sale_bill(sale_completion_request(
+                Uuid::new_v4(),
+                " S-9 ",
+                item_id,
+                "1",
+                "10",
+            ))
+            .unwrap();
+        assert_eq!(explicit.sale_number, " S-9 ");
+        let stored: String = store
+            .connection
+            .query_row(
+                "SELECT sale_number FROM sale_documents WHERE id = ?1",
+                [explicit.document_id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, " S-9 ");
+
+        // Replay with the original blank request returns the allocated number.
+        let mut replay = sale_completion_request(first.document_id, "", item_id, "1", "10");
+        replay.command_id = first.command_id;
+        let replayed = store.complete_sale_bill(replay).unwrap();
+        assert_eq!(replayed, first);
+        let next: i64 = store
+            .connection
+            .query_row(
+                "SELECT next_value FROM sale_sequence_counters WHERE counter_name = 'sale_number'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(next, 3, "replay must not consume another number");
+
+        // A rolled-back completion does not consume a number either.
+        store
+            .connection
+            .execute_batch(
+                "CREATE TRIGGER fail_sale_completion
+                 BEFORE INSERT ON sale_completion_commands
+                 BEGIN SELECT RAISE(ABORT, 'injected completion failure'); END;",
+            )
+            .unwrap();
+        assert!(
+            store
+                .complete_sale_bill(sale_completion_request(
+                    Uuid::new_v4(),
+                    "",
+                    item_id,
+                    "1",
+                    "10"
+                ))
+                .is_err()
+        );
+        store
+            .connection
+            .execute_batch("DROP TRIGGER fail_sale_completion")
+            .unwrap();
+        let after_rollback = store
+            .complete_sale_bill(sale_completion_request(
+                Uuid::new_v4(),
+                "",
+                item_id,
+                "1",
+                "10",
+            ))
+            .unwrap();
+        assert_eq!(after_rollback.sale_number, "3");
+    }
+
+    #[test]
+    fn sale_explicit_rate_change_updates_default_but_prefill_does_not() {
+        let mut store = LocalStore::in_memory().unwrap();
+        let item_id = insert_sale_item(&store, "Notebook", Some("50"));
+        seed_stock(&store, item_id, "9");
+
+        // The prefilled (unchanged) rate never rewrites the default.
+        let document_id = Uuid::new_v4();
+        store
+            .complete_sale_bill(sale_completion_request(
+                document_id,
+                "S-PREFILL",
+                item_id,
+                "1",
+                "50",
+            ))
+            .unwrap();
+        let default_price: Option<String> = store
+            .connection
+            .query_row(
+                "SELECT default_selling_price FROM items WHERE id = ?1",
+                [item_id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(default_price.as_deref(), Some("50"));
+        assert_eq!(
+            scalar(
+                &store,
+                "SELECT COUNT(*) FROM sale_document_changes WHERE field LIKE 'item_defaults:%'"
+            ),
+            0
+        );
+
+        // An explicit change updates the default and records the change.
+        let mut edit = sale_completion_request(document_id, "S-PREFILL", item_id, "1", "60");
+        edit.command_id = Uuid::new_v4();
+        edit.expected_revision = 1;
+        edit.expected_completed_revision = 1;
+        store.complete_sale_bill(edit).unwrap();
+        let default_price: String = store
+            .connection
+            .query_row(
+                "SELECT default_selling_price FROM items WHERE id = ?1",
+                [item_id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(default_price, "60");
+        let (before, after): (Option<String>, Option<String>) = store
+            .connection
+            .query_row(
+                "SELECT before_value, after_value FROM sale_document_changes
+                 WHERE field = ?1",
+                [format!("item_defaults:{item_id}")],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(before.as_deref(), Some("50"));
+        assert_eq!(after.as_deref(), Some("60"));
+
+        // Numerically equal text ("60.000" vs stored "60") is not a change.
+        let mut equal = sale_completion_request(document_id, "S-PREFILL", item_id, "1", "60.000");
+        equal.command_id = Uuid::new_v4();
+        equal.expected_revision = 2;
+        equal.expected_completed_revision = 2;
+        store.complete_sale_bill(equal).unwrap();
+        let default_price: String = store
+            .connection
+            .query_row(
+                "SELECT default_selling_price FROM items WHERE id = ?1",
+                [item_id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(default_price, "60");
+
+        // A fresh item with no default is set canonically.
+        let fresh = insert_sale_item(&store, "Fresh Book", None);
+        seed_stock(&store, fresh, "5");
+        store
+            .complete_sale_bill(sale_completion_request(
+                Uuid::new_v4(),
+                "S-FRESH",
+                fresh,
+                "1",
+                "140.00",
+            ))
+            .unwrap();
+        let default_price: Option<String> = store
+            .connection
+            .query_row(
+                "SELECT default_selling_price FROM items WHERE id = ?1",
+                [fresh.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(default_price.as_deref(), Some("140"));
+
+        // Several lines on one item: the highest sequence wins.
+        let multi = insert_sale_item(&store, "Multi Book", None);
+        seed_stock(&store, multi, "5");
+        let mut request = sale_completion_request(Uuid::new_v4(), "S-MULTI", multi, "1", "70");
+        let mut second_line = request.capture.lines[0].clone();
+        second_line.line_id = Uuid::new_v4();
+        second_line.seq = 2;
+        second_line.quantity = "1".to_owned();
+        second_line.selling_price = "80".to_owned();
+        request.capture.lines.push(second_line);
+        store.complete_sale_bill(request).unwrap();
+        let default_price: Option<String> = store
+            .connection
+            .query_row(
+                "SELECT default_selling_price FROM items WHERE id = ?1",
+                [multi.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(default_price.as_deref(), Some("80"));
+    }
+
+    /// Two live connections on one file database: a purchase completion and a
+    /// sale completion race on the same item's stock. Each completion reads
+    /// and writes stock inside its own IMMEDIATE transaction (with the
+    /// store's busy_timeout absorbing the lock wait), so no update is lost
+    /// regardless of the interleaving order.
+    #[test]
+    fn interleaved_purchase_and_sale_completion_never_loses_updates() {
+        let root = std::path::PathBuf::from("/tmp/opencode")
+            .join(format!("jainam-sale-concurrency-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("inventory.sqlite3");
+        let setup = LocalStore::open(&path).unwrap();
+        let item_id = insert_sale_item(&setup, "Shared Book", None);
+        seed_stock(&setup, item_id, "10");
+        let purchase_capture = {
+            let mut capture = capture_purchase_from_ui_snapshot(
+                Uuid::new_v4(),
+                &json!({
+                    "supplier": {"invoice_number": "PUR-CONC", "bill_date": "10/12/2026", "payment_mode": "credit", "supplier_name": "Supplier"},
+                    "bill": {"discount_mode": "percent", "discount_value": "0", "freight": "0", "roundoff": ""},
+                    "lines": [{
+                        "seq": 1, "item_name": "Shared Book", "barcode": "BC-SHARED", "group": "books",
+                        "hsn": "4901", "qty": "5", "rate": "10", "discount_mode": "percent",
+                        "discount_value": "0", "tax_mode": "sgst_cgst", "sgst": "0", "cgst": "0",
+                        "igst": "0", "mrp": "12", "selling_price": "15", "stickers": "0"
+                    }]
+                }),
+            )
+            .unwrap();
+            capture.lines[0].item_id = Some(item_id);
+            capture.lines[0].identity_resolution = IdentityResolution::ExactBarcode;
+            capture
+        };
+        let purchase_request = CompletePurchaseBill {
+            command_id: Uuid::new_v4(),
+            document_id: purchase_capture.document_id,
+            expected_revision: 0,
+            expected_completed_revision: 0,
+            capture: purchase_capture,
+            attribution: PurchaseAttribution {
+                user_id: None,
+                device_id: None,
+                client_ip: None,
+            },
+            payments: vec![],
+            allow_duplicate_invoice: true,
+        };
+        let sale_request = sale_completion_request(Uuid::new_v4(), "S-CONC", item_id, "8", "10");
+        drop(setup);
+
+        let mut purchase_store = LocalStore::open(&path).unwrap();
+        let mut sale_store = LocalStore::open(&path).unwrap();
+        let purchases =
+            std::thread::spawn(move || purchase_store.complete_purchase_bill(purchase_request));
+        let sales = std::thread::spawn(move || sale_store.complete_sale_bill(sale_request));
+        let purchase_receipt = purchases.join().unwrap().expect("purchase completion");
+        let sale_receipt = sales.join().unwrap().expect("sale completion");
+        assert_eq!(purchase_receipt.stock_effects[0].quantity_delta, "5");
+        assert_eq!(sale_receipt.stock_effects[0].quantity_delta, "-8");
+
+        // Both effects are present exactly once: 10 + 5 - 8 = 7, whichever
+        // completion won the write lock first.
+        let reader = LocalStore::open(&path).unwrap();
+        assert_eq!(stock_of(&reader, item_id), "7");
+        let purchase_delta: String = reader
+            .connection
+            .query_row(
+                "SELECT quantity_delta FROM purchase_stock_movements",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let sale_delta: String = reader
+            .connection
+            .query_row(
+                "SELECT quantity_delta FROM sale_stock_movements",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(purchase_delta, "5");
+        assert_eq!(sale_delta, "-8");
+        let _ = fs::remove_dir_all(root);
     }
 }

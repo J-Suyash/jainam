@@ -22,8 +22,8 @@ mod sale;
 mod sync;
 
 pub use sale::{
-    LoadedSaleDocument, SALE_PENDING_OPERATION_SCHEMA, SaleSearchResult, SaveSaleCapture,
-    SavedSaleDocument, SavedSaleReceipt,
+    LoadedSaleDocument, SALE_COMPLETION_PENDING_OPERATION_SCHEMA, SALE_PENDING_OPERATION_SCHEMA,
+    SaleSearchResult, SaveSaleCapture, SavedSaleDocument, SavedSaleReceipt,
 };
 pub use sync::{PendingSyncOperation, SyncCatalogItem, SyncConflictRecord};
 pub use sync::{SUPPLIER_NAMESPACE, deterministic_supplier_id};

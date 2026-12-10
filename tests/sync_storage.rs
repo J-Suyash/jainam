@@ -6,16 +6,19 @@ use std::{fs, path::PathBuf};
 use jainam_inventory::{
     purchase_completion::{CompletePurchaseBill, PurchasePaymentInput},
     purchase_document::{
-        IdentityResolution, PurchaseAttribution, PurchaseCapture, SavePurchaseCapture,
-        SupplierCapture, capture_from_ui_snapshot,
+        IdentityResolution, PartyDisplay, PurchaseAttribution, PurchaseCapture,
+        SavePurchaseCapture, SupplierCapture, capture_from_ui_snapshot,
     },
+    sale_completion::{CompleteSaleBill, SalePaymentInput},
+    sale_document::{SaleCapture, capture_from_ui_snapshot as capture_sale_from_ui_snapshot},
     storage::{
-        AuditActor, LocalStore, PendingSyncOperation, StorageError, SyncCatalogItem,
-        SyncConflictRecord, deterministic_supplier_id,
+        AuditActor, LocalStore, PendingSyncOperation, SaveSaleCapture, StorageError,
+        SyncCatalogItem, SyncConflictRecord, deterministic_supplier_id,
     },
     sync_protocol::{
         KIND_DOCUMENT_CREATE, KIND_DOCUMENT_EDIT, KIND_PURCHASE_COMPLETE,
-        KIND_PURCHASE_COMPLETED_EDIT, SyncOperation, SyncOrigin,
+        KIND_PURCHASE_COMPLETED_EDIT, KIND_SALE_COMPLETE, KIND_SALE_COMPLETED_EDIT,
+        KIND_SALE_DOCUMENT_CREATE, KIND_SALE_DOCUMENT_EDIT, SyncOperation, SyncOrigin,
     },
 };
 use rusqlite::Connection;
@@ -716,6 +719,395 @@ fn deterministic_supplier_id_converges_and_is_queued() {
     assert_eq!(
         first.supplier_purchase_balance(expected).unwrap(),
         second.supplier_purchase_balance(expected).unwrap()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Sale sync kinds
+// ---------------------------------------------------------------------------
+
+fn sale_capture(
+    document_id: Uuid,
+    item_id: Option<Uuid>,
+    party_id: Option<Uuid>,
+    sale_number: &str,
+) -> SaleCapture {
+    let mut capture = capture_sale_from_ui_snapshot(
+        document_id,
+        &json!({
+            "customer": {
+                "customer_name": "Customer",
+                "sale_number": sale_number,
+                "bill_date": "10/12/2026",
+                "payment_mode": "credit"
+            },
+            "bill": {
+                "discount_mode": "percent",
+                "discount_value": "0",
+                "freight": "0",
+                "roundoff": ""
+            },
+            "lines": [{
+                "seq": 1,
+                "item_name": "Book",
+                "barcode": "BC-1",
+                "group": "Books",
+                "qty": "2",
+                "rate": "50",
+                "discount_mode": "percent",
+                "discount_value": "0",
+                "mrp": "60"
+            }]
+        }),
+    )
+    .unwrap();
+    capture.customer.party_id = party_id;
+    if let Some(item_id) = item_id {
+        capture.lines[0].item_id = Some(item_id);
+        capture.lines[0].identity_resolution = IdentityResolution::ExactBarcode;
+    }
+    capture
+}
+
+fn sale_complete_request(
+    command_id: Uuid,
+    capture: SaleCapture,
+    user: Uuid,
+    device: Uuid,
+) -> CompleteSaleBill {
+    CompleteSaleBill {
+        command_id,
+        document_id: capture.document_id,
+        expected_revision: 0,
+        expected_completed_revision: 0,
+        capture,
+        attribution: attribution(user, device),
+        payments: vec![],
+        allow_duplicate_sale_number: true,
+    }
+}
+
+#[test]
+fn applied_sale_completion_matches_facts_and_replay_is_noop() {
+    let source_db = TempDb::new("sale-complete-source");
+    let target_db = TempDb::new("sale-complete-target");
+    let mut source = source_db.open();
+    let mut target = target_db.open();
+    let (user, device) = register(&mut source);
+    register_ids(&mut target, user, device);
+    let wire_origin = origin(user, device);
+    let actor = AuditActor {
+        user_id: Some(user),
+        device_id: Some(device),
+    };
+    // The party and item exist only on the source: the apply path must ensure
+    // them with their exact stable ids.
+    let party_id = source
+        .create_party(
+            "Customer",
+            Some("Addr"),
+            Some("9876543210"),
+            None,
+            Some("buyer@example.test"),
+            actor,
+        )
+        .unwrap();
+    let item_id = Uuid::new_v4();
+    import_item(&mut source, item_id, "BC-1");
+
+    let document_id = Uuid::new_v4();
+    let command_id = Uuid::new_v4();
+    let mut request = sale_complete_request(
+        command_id,
+        sale_capture(document_id, Some(item_id), Some(party_id), ""),
+        user,
+        device,
+    );
+    request.payments = vec![SalePaymentInput {
+        payment_id: Uuid::new_v4(),
+        method: "Cash".into(),
+        amount: "100".into(),
+        reference: "receipt".into(),
+    }];
+    let receipt = source.complete_sale_bill(request).unwrap();
+    assert_eq!(
+        (&receipt.total, &receipt.paid),
+        (&"100".into(), &"100".into())
+    );
+    assert_eq!(receipt.sale_number, "1", "blank numbers auto-allocate");
+
+    // Advance the target's own auto-number counter first: a locally allocated
+    // number would be "2", so applying the origin's "1" proves the queued
+    // payload carries the origin's allocation.
+    let local_item = Uuid::new_v4();
+    import_item(&mut target, local_item, "BC-LOCAL");
+    let local_document = Uuid::new_v4();
+    let local_receipt = target
+        .complete_sale_bill(sale_complete_request(
+            Uuid::new_v4(),
+            sale_capture(local_document, Some(local_item), None, ""),
+            user,
+            device,
+        ))
+        .unwrap();
+    assert_eq!(local_receipt.sale_number, "1");
+    assert!(
+        target
+            .load_sale_completion_state(local_document)
+            .unwrap()
+            .is_some()
+    );
+
+    let pending = pending_kind(&source, KIND_SALE_COMPLETE);
+    assert_eq!(pending.op_id, command_id);
+    let payload: serde_json::Value = serde_json::from_str(&pending.payload_json).unwrap();
+    assert_eq!(
+        payload["capture"]["sale_number"],
+        serde_json::Value::String("1".into())
+    );
+    let complete_op = op_from_pending(&pending);
+    target
+        .apply_sync_operation(&complete_op, &wire_origin)
+        .unwrap();
+
+    // The origin's allocated number wins over the target's counter.
+    let applied = target.load_sale_document(document_id).unwrap().unwrap();
+    assert_eq!(applied.document.capture.sale_number, "1");
+    assert_eq!(applied.document.revision, 1);
+    assert!(matches!(
+        applied.party_display,
+        PartyDisplay::Linked { party_id: linked, .. } if linked == party_id
+    ));
+
+    // Catalog identities ensured with exact ids; stock went negative.
+    assert_eq!(
+        target.search_purchase_parties("Customer", 10).unwrap()[0].party_id,
+        party_id
+    );
+    assert_eq!(target.item_stock_quantity(item_id).unwrap(), "-2");
+
+    // Frozen completion state matches the source (wall-clock fields excepted).
+    let source_state = source
+        .load_sale_completion_state(document_id)
+        .unwrap()
+        .unwrap();
+    let target_state = target
+        .load_sale_completion_state(document_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        source_state.completed_revision,
+        target_state.completed_revision
+    );
+    assert_eq!(
+        (
+            &source_state.total,
+            &source_state.paid,
+            &source_state.balance,
+            &source_state.accounting_status
+        ),
+        (
+            &target_state.total,
+            &target_state.paid,
+            &target_state.balance,
+            &target_state.accounting_status
+        )
+    );
+    assert_eq!(source_state.payments, target_state.payments);
+    assert_eq!(source_state.snapshot, target_state.snapshot);
+    let payment: (String, String) = target_db
+        .raw()
+        .query_row(
+            "SELECT status, amount FROM sale_payments WHERE document_id = ?1",
+            [document_id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(payment, ("active".into(), "100".into()));
+
+    // Replay is a no-op.
+    target
+        .apply_sync_operation(&complete_op, &wire_origin)
+        .unwrap();
+    assert_eq!(target.item_stock_quantity(item_id).unwrap(), "-2");
+    assert_eq!(
+        target
+            .load_sale_document(document_id)
+            .unwrap()
+            .unwrap()
+            .document
+            .revision,
+        1
+    );
+
+    // A walk-in sale replicates without minting any party.
+    source.mark_sync_accepted(&[(command_id, 1)]).unwrap();
+    let walk_document = Uuid::new_v4();
+    let walk_command = Uuid::new_v4();
+    source
+        .complete_sale_bill(sale_complete_request(
+            walk_command,
+            sale_capture(walk_document, Some(item_id), None, "S-WALK"),
+            user,
+            device,
+        ))
+        .unwrap();
+    let walk_op = op_from_pending(&pending_kind(&source, KIND_SALE_COMPLETE));
+    assert_eq!(walk_op.op_id, walk_command);
+    target.apply_sync_operation(&walk_op, &wire_origin).unwrap();
+    let walk = target.load_sale_document(walk_document).unwrap().unwrap();
+    assert!(
+        !matches!(walk.party_display, PartyDisplay::Linked { .. }),
+        "walk-ins stay party-less"
+    );
+    assert_eq!(
+        target
+            .search_purchase_parties("Customer", 10)
+            .unwrap()
+            .len(),
+        1
+    );
+    let walk_customer: Option<String> = target_db
+        .raw()
+        .query_row(
+            "SELECT customer_party_id FROM sale_completions WHERE document_id = ?1",
+            [walk_document.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(walk_customer, None);
+}
+
+#[test]
+fn sale_draft_ops_replicate_with_revision_continuity_without_stock() {
+    let source_db = TempDb::new("sale-draft-source");
+    let target_db = TempDb::new("sale-draft-target");
+    let mut source = source_db.open();
+    let mut target = target_db.open();
+    let (user, device) = register(&mut source);
+    register_ids(&mut target, user, device);
+    let wire_origin = origin(user, device);
+    let item_id = Uuid::new_v4();
+    import_item(&mut source, item_id, "BC-1");
+
+    let document_id = Uuid::new_v4();
+    let create_id = Uuid::new_v4();
+    source
+        .save_sale_capture(SaveSaleCapture {
+            command_id: create_id,
+            expected_revision: 0,
+            capture: sale_capture(document_id, Some(item_id), None, "S-DRAFT"),
+            attribution: attribution(user, device),
+        })
+        .unwrap();
+    let create_op = op_from_pending(&pending_kind(&source, KIND_SALE_DOCUMENT_CREATE));
+    assert_eq!(create_op.op_id, create_id);
+    target
+        .apply_sync_operation(&create_op, &wire_origin)
+        .unwrap();
+
+    let loaded = target.load_sale_document(document_id).unwrap().unwrap();
+    assert_eq!(loaded.document.revision, 1);
+    assert_eq!(loaded.document.parent_revision, None);
+    assert_eq!(target.item_stock_quantity(item_id).unwrap(), "0");
+
+    let mut edited = sale_capture(document_id, Some(item_id), None, "S-DRAFT");
+    edited.lines[0].quantity = "3".into();
+    source
+        .save_sale_capture(SaveSaleCapture {
+            command_id: Uuid::new_v4(),
+            expected_revision: 1,
+            capture: edited,
+            attribution: attribution(user, device),
+        })
+        .unwrap();
+    let edit_op = op_from_pending(&pending_kind(&source, KIND_SALE_DOCUMENT_EDIT));
+    target.apply_sync_operation(&edit_op, &wire_origin).unwrap();
+
+    let loaded = target.load_sale_document(document_id).unwrap().unwrap();
+    assert_eq!(loaded.document.revision, 2);
+    assert_eq!(loaded.document.parent_revision, Some(1));
+    assert_eq!(target.item_stock_quantity(item_id).unwrap(), "0");
+
+    target.apply_sync_operation(&edit_op, &wire_origin).unwrap();
+    let loaded = target.load_sale_document(document_id).unwrap().unwrap();
+    assert_eq!(loaded.document.revision, 2);
+    assert!(target.pending_sync_operations(200).unwrap().is_empty());
+}
+
+#[test]
+fn pending_queue_unions_purchase_and_sale_operations_in_sequence_order() {
+    let database = TempDb::new("sale-mixed-queue");
+    let mut store = database.open();
+    let (user, device) = register(&mut store);
+    let party_id = store
+        .create_party("Supplier", None, None, None, None, AuditActor::default())
+        .unwrap();
+    let item_id = Uuid::new_v4();
+    import_item(&mut store, item_id, "BC-1");
+
+    let purchase_document = Uuid::new_v4();
+    store
+        .save_purchase_capture(SavePurchaseCapture {
+            command_id: Uuid::new_v4(),
+            expected_revision: 0,
+            capture: sample_capture(purchase_document, Some(item_id), Some(party_id)),
+            attribution: attribution(user, device),
+        })
+        .unwrap();
+    let sale_document = Uuid::new_v4();
+    store
+        .save_sale_capture(SaveSaleCapture {
+            command_id: Uuid::new_v4(),
+            expected_revision: 0,
+            capture: sale_capture(sale_document, Some(item_id), None, ""),
+            attribution: attribution(user, device),
+        })
+        .unwrap();
+
+    // Both queues are read as one union; a sequence tie orders the purchase
+    // row first, and each row maps to its own seam's wire kind.
+    let pending = store.pending_sync_operations(200).unwrap();
+    let kinds: Vec<&str> = pending.iter().map(|row| row.kind.as_str()).collect();
+    assert_eq!(kinds, vec![KIND_DOCUMENT_CREATE, KIND_SALE_DOCUMENT_CREATE]);
+    let sale_row = pending
+        .iter()
+        .find(|row| row.kind == KIND_SALE_DOCUMENT_CREATE)
+        .unwrap();
+    assert_eq!(sale_row.document_id, sale_document);
+
+    // Completing the sale flips its pending row to the completion kind and
+    // queues the allocated sale number.
+    let mut completion = sale_complete_request(
+        Uuid::new_v4(),
+        {
+            let mut capture = sale_capture(sale_document, Some(item_id), None, "");
+            capture.lines[0].quantity = "1".into();
+            capture
+        },
+        user,
+        device,
+    );
+    completion.expected_revision = 1;
+    completion.expected_completed_revision = 0;
+    let receipt = store.complete_sale_bill(completion).unwrap();
+    assert_eq!(receipt.sale_number, "1");
+    let pending = store.pending_sync_operations(200).unwrap();
+    let kinds: Vec<&str> = pending.iter().map(|row| row.kind.as_str()).collect();
+    // Every command keeps its own pending row (mirroring purchases): the
+    // draft create plus the completion.
+    assert_eq!(
+        kinds,
+        vec![
+            KIND_DOCUMENT_CREATE,
+            KIND_SALE_DOCUMENT_CREATE,
+            KIND_SALE_COMPLETE
+        ]
+    );
+    assert!(
+        pending
+            .iter()
+            .all(|row| row.kind != KIND_SALE_COMPLETED_EDIT)
     );
 }
 
