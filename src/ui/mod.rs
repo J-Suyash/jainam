@@ -1,14 +1,19 @@
+pub mod bill_actions;
 pub mod purchase_entry;
+pub mod shell;
 pub mod text_input;
 pub mod theme;
 
 use gpui::App;
 
-/// Register the keyboard map for the purchase-entry shell.
+/// Register the keyboard map for the application shell.
 ///
 /// Only non-printing keys and modifier combinations are bound here. Printable
 /// characters remain native text input, so scanner/typewriter input can never
-/// trigger a shortcut.
+/// trigger a shortcut. The bill-entry bindings live in `bill_actions` and are
+/// reached through `purchase_entry::bind_keys`, which keeps the v1.0.0
+/// registration order; the shell itself binds nothing, so it never shadows a
+/// page's keys.
 pub fn bind_keys(cx: &mut App) {
     text_input::bind_keys(cx);
     purchase_entry::bind_keys(cx);

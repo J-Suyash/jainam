@@ -45,6 +45,17 @@ pub(crate) fn drafts_path_for(database_path: &Path) -> PathBuf {
     database_path.with_file_name("purchase-ui-drafts.sqlite3")
 }
 
+/// Sibling draft file reserved for the future sale-entry page. Sale drafts get
+/// their own connection and file so purchase session state is never touched.
+/// Nothing opens this path yet — the sale page does not exist — but the
+/// existing [`open_draft_store`] is already path-generic, so the later phase
+/// can call `open_draft_store(&sale_drafts_path_for(...))` without any new
+/// opening logic.
+#[allow(dead_code)]
+pub(crate) fn sale_drafts_path_for(database_path: &Path) -> PathBuf {
+    database_path.with_file_name("sale-ui-drafts.sqlite3")
+}
+
 pub(crate) fn local_database_path() -> Result<PathBuf, Box<dyn std::error::Error>> {
     let path = if let Some(path) = env::var_os("JAINAM_DB_PATH") {
         PathBuf::from(path)
@@ -201,5 +212,21 @@ mod tests {
         );
         let (draft, _) = open_draft_store(&session);
         assert!(draft.unwrap().load("startup-test").unwrap().is_some());
+    }
+
+    #[test]
+    fn sale_drafts_path_is_a_distinct_sibling_file() {
+        let fixture = Fixture::new();
+        let inventory = fixture.0.join("shop/inventory.sqlite3");
+        let purchase = drafts_path_for(&inventory);
+        let sale = sale_drafts_path_for(&inventory);
+        assert_ne!(purchase, sale);
+        assert_ne!(sale, inventory);
+        assert_eq!(sale.parent(), purchase.parent());
+        // Opening the sale draft file works through the same generic opener
+        // and never touches the purchase draft file.
+        let (sale_store, status) = open_draft_store(&sale);
+        assert!(sale_store.is_some(), "{status}");
+        assert!(!purchase.exists());
     }
 }

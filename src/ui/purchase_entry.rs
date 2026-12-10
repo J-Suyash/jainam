@@ -14,9 +14,9 @@
 //! working-session authority for unfinished input.
 
 use gpui::{
-    App, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight, KeyBinding, MouseDownEvent,
-    MouseButton, MouseMoveEvent, Render, Rgba, ScrollHandle, ScrollWheelEvent, SharedString,
-    Window, actions, div, prelude::*, px,
+    App, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight, MouseDownEvent, MouseButton,
+    MouseMoveEvent, Render, Rgba, ScrollHandle, ScrollWheelEvent, SharedString, Window, div,
+    prelude::*, px,
 };
 use jainam_inventory::pricing::{
     self, BillAdjustmentInput, BillAmounts, DiscountKind, GstInput, LineAmounts, LineInput,
@@ -35,6 +35,14 @@ use std::path::PathBuf;
 use std::time::Duration;
 use uuid::Uuid;
 
+// The bill-entry action set and its key bindings are shared with the future
+// sale page. They are defined once in `super::bill_actions` and imported here
+// under their existing names, so dispatch targets and key contexts stay
+// exactly as in v1.0.0.
+use super::bill_actions::{
+    AddItem, Dismiss, FocusNext, FocusPrev, FocusSearch, NextField, SaveDraft, SuggestionNext,
+    SuggestionPrev,
+};
 use super::text_input::TextInput;
 use super::theme;
 
@@ -54,35 +62,12 @@ const BILL_SEARCH_PAGE_SIZE: usize = 50;
 /// Fetch another page when the user is this close to the end of the loaded list.
 const BILL_SEARCH_PREFETCH_ROWS: usize = 10;
 
-actions!(
-    jainam_app,
-    [
-        FocusNext,
-        FocusPrev,
-        Dismiss,
-        NextField,
-        AddItem,
-        FocusSearch,
-        SaveDraft,
-        SuggestionPrev,
-        SuggestionNext
-    ]
-);
-
-/// Only non-printing keys and modifier chords are bound. Printable keys stay
-/// inside the native text input so scanner input and ordinary typing are safe.
-/// Up/Down only ever navigate an open autocomplete menu; they do not move focus.
+/// Bind the purchase-entry keymap. The bindings themselves are defined once in
+/// [`super::bill_actions`] so the future sale page can share them; this
+/// wrapper keeps the `ui::bind_keys` call site and registration order
+/// (`text_input` first, then bill actions) unchanged from v1.0.0.
 pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("tab", FocusNext, None),
-        KeyBinding::new("shift-tab", FocusPrev, None),
-        KeyBinding::new("escape", Dismiss, None),
-        KeyBinding::new("enter", NextField, Some("TextInput")),
-        KeyBinding::new("secondary-enter", AddItem, None),
-        KeyBinding::new("secondary-f", FocusSearch, None),
-        KeyBinding::new("up", SuggestionPrev, None),
-        KeyBinding::new("down", SuggestionNext, None),
-    ]);
+    super::bill_actions::bind_keys(cx);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

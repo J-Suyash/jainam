@@ -1,8 +1,10 @@
 //! Jainam Book House — native desktop entry point.
 //!
-//! The window hosts the purchase-entry page. Raw UI input is persisted to a
-//! standalone UI-draft SQLite database. Completion posts local purchase/stock
-//! facts atomically; full accounting and remote synchronization remain deferred.
+//! The window hosts the application shell: the purchase-entry page today,
+//! with sale-entry, history and stock pages as placeholders until their
+//! phases land. Raw UI input is persisted to a standalone UI-draft SQLite
+//! database. Completion posts local purchase/stock facts atomically; full
+//! accounting and remote synchronization remain deferred.
 //!
 //! Diagnostics always go to a dated file next to the database (`logs/`). The
 //! same binary supports `--version` and `--db-check`, which creates/migrates a
@@ -21,7 +23,7 @@ use gpui::{
 use jainam_inventory::logging;
 use local_startup::{drafts_path_for, local_database_path, open_draft_store, open_local_store};
 
-use crate::ui::purchase_entry::PurchaseEntryView;
+use crate::ui::shell::AppShell;
 
 #[derive(Clone, Copy)]
 enum Mode {
@@ -152,7 +154,7 @@ fn main() {
                 },
                 move |_, cx| {
                     cx.new(move |cx| {
-                        PurchaseEntryView::new(
+                        AppShell::new(
                             build_note.clone(),
                             database_path.clone(),
                             local_store,
@@ -165,12 +167,12 @@ fn main() {
             .expect("failed to open the Jainam inventory window");
 
         window
-            .update(cx, |view, window, cx| {
-                view.install(cx);
-                view.focus_initial(window, cx);
+            .update(cx, |shell, window, cx| {
+                shell.install(cx);
+                shell.focus_initial(window, cx);
                 cx.activate(true);
             })
-            .expect("failed to install the purchase-entry view");
+            .expect("failed to install the application shell");
     });
 }
 
