@@ -40,13 +40,13 @@ CREATE TABLE sale_documents (
     updated_at_ms INTEGER NOT NULL
 );
 
--- Auto-generated sale number, editable before completion. Uniqueness is
--- enforced at the schema level for every allocated number; a freshly created
--- draft may sit blank until allocation, so the constraint is partial over
--- non-blank text.
-CREATE UNIQUE INDEX sale_documents_sale_number_unique
-    ON sale_documents(sale_number) WHERE trim(sale_number) <> '';
-
+-- Auto-generated sale number, editable before completion. Uniqueness is NOT
+-- enforced at the schema level: duplicates are advisory, mirroring supplier
+-- invoice numbers on purchases. Completion warns and the user may explicitly
+-- continue (allow_duplicate_sale_number), and cross-device collisions remain
+-- owner-managed per docs/sale-rules.md. Indexes below support lookup and
+-- case-insensitive search only. A freshly created draft may sit blank until
+-- allocation.
 CREATE INDEX sale_documents_sale_number_search
     ON sale_documents(sale_number COLLATE NOCASE);
 
