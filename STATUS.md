@@ -203,6 +203,32 @@ Linux release is built and headless-checked locally, then uploaded to the
 release. The Windows workflow is run manually with `publish_release` enabled;
 its run id and verified assets are recorded below after it completes.
 
+Windows workflow run `48501597731` passed tests, native build, sync tool
+builds, headless DB create/migrate, NSIS installer build, silent
+install/uninstall smoke test and packaging. Its publish step failed on a
+workflow scripting bug (empty `--prerelease` fallback for stable versions —
+fixed in `3d35758`), so the verified artifacts from that run were published
+manually as the full release `v1.0.0`. Linux was built locally,
+`--db-check`-verified (schema 5, integrity ok) and uploaded.
+
+Verified assets on `v1.0.0` (full release):
+
+- `jainam-book-house-setup-1.0.0.exe` (installer)
+- `jainam-book-house-portable-1.0.0.zip`
+- `jainam-inventory-1.0.0.exe`
+- `jainam-sync-1.0.0.exe`, `jainam-sync-server-1.0.0.exe`
+- `jainam-linux-v1.0.0.tar.gz` (SHA-256
+  `fda96a3973b9fc58953008ada8463aa2d8b5d1e1f872c8f647b0a14dc004014c`)
+- `SHA256SUMS.txt`, `SHA256SUMS-linux.txt`, `latest.json`, `RELEASE-NOTES.md`
+
+## Previous release (v0.1.0-alpha.9)
+
+Source changes since alpha.8 (all owner-reported): item renames with barcode
+re-linking, real quantity default, searchable ISBN/invoice dropdowns with
+price prefill, search popup reopen, duplicate-supplier confirmation,
+saved-bill toast, live phone validation, Save-draft button removed, and
+pre-migration versioned database snapshots.
+
 Windows workflow run `48495038816` passed tests, native build, sync tool
 builds, headless DB create/migrate, NSIS installer build, silent
 install/uninstall smoke test, packaging and prerelease publish. Linux was
