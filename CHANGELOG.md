@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Row edits re-link by barcode:** renaming a row in the editor deliberately
+  drops its catalog link (free-typed text is a new identity), which made
+  Complete bill refuse with "Item #1 is not linked". Pressing Update row now
+  re-links automatically when the row's barcode still exactly matches a stored
+  item — the name snaps back to the master's canonical name and the completion
+  errors name the offending row ("Item #1 (…) is not linked…").
+
 - **Quantity defaults to a real 1:** the quantity field now genuinely holds 1
   (it was an empty field that only displayed "1", so Add item failed with a
   positive-number error). Typing 2 replaces the default wholesale — `2`, never

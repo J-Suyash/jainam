@@ -2648,6 +2648,34 @@ impl PurchaseEntryView {
         cx.notify();
     }
 
+    /// Exact barcode/ISBN lookup in the item catalog: one bounded read narrowed
+    /// by [`catalog::exact_barcode_match`] to the single item whose stored
+    /// barcode equals the text; `items.barcode UNIQUE` guarantees at most one.
+    fn catalog_item_by_barcode(&self, raw: &str) -> Option<catalog::ItemSuggestion> {
+        let code = raw.trim();
+        if code.is_empty() {
+            return None;
+        }
+        let store = self.local_store.as_ref()?;
+        let matches = store.search_purchase_items(code, SUGGESTION_LIMIT).ok()?;
+        let suggestions: Vec<catalog::ItemSuggestion> = matches
+            .into_iter()
+            .map(|matched| catalog::ItemSuggestion {
+                item_id: Some(matched.item_id),
+                name: matched.name,
+                barcode: matched.barcode,
+                hsn: matched.hsn_code,
+                group: matched.group_name,
+                custom_group: String::new(),
+                mrp: matched.default_mrp,
+                selling_price: matched.default_selling_price,
+                identity: IdentityResolution::ExplicitManual,
+                from_session: false,
+            })
+            .collect();
+        catalog::exact_barcode_match(code, &suggestions)
+    }
+
     /// Fast catalog lookup on the barcode/ISBN box: when the typed text is an
     /// exactly stored barcode, the pending line is filled from the item master
     /// (name, group, HSN). Kept synchronous like the item-name suggestions —
@@ -2665,29 +2693,7 @@ impl PurchaseEntryView {
             return;
         }
         self.barcode_autofill_query = Some(query.clone());
-        let Some(store) = self.local_store.as_ref() else {
-            return;
-        };
-        let matches = match store.search_purchase_items(&query, 5) {
-            Ok(matches) => matches,
-            Err(_) => return,
-        };
-        let suggestions: Vec<catalog::ItemSuggestion> = matches
-            .into_iter()
-            .map(|matched| catalog::ItemSuggestion {
-                item_id: Some(matched.item_id),
-                name: matched.name,
-                barcode: matched.barcode,
-                hsn: matched.hsn_code,
-                group: matched.group_name,
-                custom_group: String::new(),
-                mrp: matched.default_mrp,
-                selling_price: matched.default_selling_price,
-                identity: IdentityResolution::ExplicitManual,
-                from_session: false,
-            })
-            .collect();
-        let Some(suggestion) = catalog::exact_barcode_match(&query, &suggestions) else {
+        let Some(suggestion) = self.catalog_item_by_barcode(&query) else {
             return;
         };
         self.apply_item_suggestion(suggestion, cx);
@@ -3797,7 +3803,7 @@ impl PurchaseEntryView {
         // Defensive re-check: even if an observer has not run yet, an edited
         // identifier must not update a line against the old item link.
         self.clear_stale_item_link_if_identifier_changed(cx);
-        let values = self.read_editor(cx);
+        let mut values = self.read_editor(cx);
         let amounts = match self.validate_editor(&values) {
             Ok(amounts) => amounts,
             Err(error) => {
@@ -3810,6 +3816,34 @@ impl PurchaseEntryView {
                 return;
             }
         };
+
+        // A renamed row loses its catalog link by design: free-typed text is a
+        // new identity, and a line must never carry one item's id with another
+        // item's text. When the row's barcode still exactly matches a stored
+        // item, re-link to that master and snap the identity text onto it —
+        // the same outcome the Add command produces for these values.
+        let mut relinked_note = String::new();
+        if self.line_form.item_id.is_none() {
+            if let Some(item) = self.catalog_item_by_barcode(&values.barcode) {
+                if let Some(item_id) = item.item_id {
+                    self.line_form.item_id = item.item_id;
+                    self.line_form.identity = IdentityResolution::ExactBarcode;
+                    self.line_form.linked_name = Some(item.name.clone());
+                    self.line_form.linked_barcode = Some(item.barcode.clone());
+                    self.line_form.linked_hsn = Some(item.hsn.clone());
+                    set_text(&self.line_form.item_name, item.name.clone(), cx);
+                    set_text(&self.line_form.barcode, item.barcode.clone(), cx);
+                    set_text(&self.line_form.hsn, item.hsn.clone(), cx);
+                    values.name = item.name.clone();
+                    values.barcode = item.barcode.clone();
+                    values.hsn = item.hsn.clone();
+                    relinked_note = format!(
+                        " Relinked to catalog item {} by barcode; the item name follows the master.",
+                        &item_id.to_string()[..8]
+                    );
+                }
+            }
+        }
 
         // Update never regenerates a barcode; the line's stored raw code (or the
         // user's new explicit entry) is kept exactly.
@@ -3833,7 +3867,7 @@ impl PurchaseEntryView {
             self.reset_editor_inputs(cx);
             self.form_error = None;
             self.status = format!(
-                "Updated line #{seq}: {} incl. GST, saved in one draft write.{warnings} No stock or ledger was posted.",
+                "Updated line #{seq}: {} incl. GST, saved in one draft write.{warnings}{relinked_note} No stock or ledger was posted.",
                 pricing::currency(amounts.total)
             );
             self.status_kind = if warnings.is_empty() {

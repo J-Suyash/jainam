@@ -74,8 +74,8 @@ fn quantities(
     for line in &capture.lines {
         let item = line.item_id.ok_or_else(|| {
             invalid(format!(
-                "Item #{} must be linked to the catalog; use Add item first",
-                line.seq
+                "Item #{} ({}) must be linked to the catalog; use Add item first or pick the catalog item for this row",
+                line.seq, line.item_name
             ))
         })?;
         let frozen = snapshot
@@ -267,8 +267,8 @@ impl LocalStore {
         for line in &request.capture.lines {
             let item = line.item_id.ok_or_else(|| {
                 invalid(format!(
-                    "Item #{} is not linked; use Add item first",
-                    line.seq
+                    "Item #{} ({}) is not linked; use Add item first or pick the catalog item for this row",
+                    line.seq, line.item_name
                 ))
             })?;
             ensure_item_exists(transaction, item)?;
