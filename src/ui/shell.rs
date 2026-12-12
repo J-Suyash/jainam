@@ -1,9 +1,13 @@
 //! Top-level application shell hosting the book's pages.
 //!
-//! The shell owns the four top-level views — "Purchase entry", "Sale entry",
-//! "History", "Stock" — and renders exactly one page at a time. Navigation is
+//! The shell owns the top-level views — "Purchase entry", "Sale entry",
+//! "History", "Ledger", "Stock" and "Item search" — and renders exactly one
+//! page at a time. Navigation is
 //! available both from the compact top tab strip and the app-level left
-//! sidebar; both call the same [`AppShell::activate_page`] path.
+//! sidebar; both call the same [`AppShell::activate_page`] path. The sidebar
+//! slides in from the left edge (or stays pinned with the ☰ toggle), matching
+//! the purchase page's original rail, and carries the purchase-only Sync/Server
+//! switches when the Purchase entry page is active.
 //!
 //! The purchase and sale pages are the real [`PurchaseEntryView`] and
 //! [`SaleEntryView`] entities, each built with its own stores and kept alive
@@ -20,14 +24,16 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, Entity, FontWeight, Render, SharedString, Stateful,
-    Window, div, prelude::*, px,
+    AnyElement, ClickEvent, Context, Div, Entity, FontWeight, MouseMoveEvent, Render, SharedString,
+    Stateful, Window, div, prelude::*, px,
 };
 use jainam_inventory::storage::{HistoryDocumentKind, LocalStore};
 use jainam_inventory::ui_drafts::DraftStore;
 use uuid::Uuid;
 
 use super::history_view::HistoryView;
+use super::item_search::ItemSearchView;
+use super::ledger_view::LedgerView;
 use super::purchase_entry::PurchaseEntryView;
 use super::sale_entry::SaleEntryView;
 use super::stock_view::StockView;
@@ -39,16 +45,20 @@ pub enum ShellPage {
     PurchaseEntry,
     SaleEntry,
     History,
+    Ledger,
     Stock,
+    ItemSearch,
 }
 
 impl ShellPage {
     /// Every page in tab-strip order.
-    const ALL: [ShellPage; 4] = [
+    const ALL: [ShellPage; 6] = [
         ShellPage::PurchaseEntry,
         ShellPage::SaleEntry,
         ShellPage::History,
+        ShellPage::Ledger,
         ShellPage::Stock,
+        ShellPage::ItemSearch,
     ];
 
     fn label(self) -> &'static str {
@@ -56,7 +66,9 @@ impl ShellPage {
             Self::PurchaseEntry => "Purchase entry",
             Self::SaleEntry => "Sale entry",
             Self::History => "History",
+            Self::Ledger => "Ledger",
             Self::Stock => "Stock",
+            Self::ItemSearch => "Item search",
         }
     }
 
@@ -66,7 +78,9 @@ impl ShellPage {
             Self::PurchaseEntry => "shell-tab-purchase",
             Self::SaleEntry => "shell-tab-sale",
             Self::History => "shell-tab-history",
+            Self::Ledger => "shell-tab-ledger",
             Self::Stock => "shell-tab-stock",
+            Self::ItemSearch => "shell-tab-item-search",
         }
     }
 
@@ -76,7 +90,9 @@ impl ShellPage {
             Self::PurchaseEntry => "Jainam Book House — Purchase entry",
             Self::SaleEntry => "Jainam Book House — Sale entry",
             Self::History => "Jainam Book House — History",
+            Self::Ledger => "Jainam Book House — Ledger",
             Self::Stock => "Jainam Book House — Stock",
+            Self::ItemSearch => "Jainam Book House — Item search",
         }
     }
 }
@@ -95,13 +111,24 @@ pub struct AppShell {
     /// the history-tab CRUD needs `&mut LocalStore`, so a private connection is
     /// cleaner than sharing the entry pages' stores.
     history: Entity<HistoryView>,
+    /// Read-only combined party ledger with its own inventory connection.
+    ledger: Entity<LedgerView>,
     /// Read-only stock page with its own inventory connection.
     stock: Entity<StockView>,
+    /// Read-only global item search page with its own inventory connection.
+    item_search: Entity<ItemSearchView>,
     /// Whether each page's one-time install has run. Each must run exactly once.
     purchase_installed: bool,
     sale_installed: bool,
     history_installed: bool,
     stock_installed: bool,
+    item_search_installed: bool,
+    /// Whether the shell-owned sliding sidebar is currently rendered. Hover near
+    /// the left edge opens it; moving into the content closes it unless pinned.
+    sidebar_open: bool,
+    /// Explicit pin from the ☰ toggle. When pinned the sidebar stays open
+    /// regardless of cursor position.
+    sidebar_pinned: bool,
 }
 
 impl AppShell {
@@ -116,6 +143,8 @@ impl AppShell {
         sale_draft_store: Option<DraftStore>,
         history_local_store: Option<LocalStore>,
         stock_local_store: Option<LocalStore>,
+        item_search_local_store: Option<LocalStore>,
+        ledger_local_store: Option<LocalStore>,
         cx: &mut Context<Self>,
     ) -> Self {
         let purchase = cx.new(|cx| {
@@ -138,16 +167,23 @@ impl AppShell {
         });
         let history = cx.new(|cx| HistoryView::new(history_local_store, cx));
         let stock = cx.new(|cx| StockView::new(stock_local_store, cx));
+        let item_search = cx.new(|cx| ItemSearchView::new(item_search_local_store, cx));
+        let ledger = cx.new(|cx| LedgerView::new(ledger_local_store, cx));
         Self {
             active_page: ShellPage::PurchaseEntry,
             purchase,
             sale,
             history,
+            ledger,
             stock,
+            item_search,
             purchase_installed: false,
             sale_installed: false,
             history_installed: false,
             stock_installed: false,
+            item_search_installed: false,
+            sidebar_open: false,
+            sidebar_pinned: false,
         }
     }
 
@@ -182,6 +218,33 @@ impl AppShell {
         if !self.stock_installed {
             self.stock_installed = true;
             self.stock.update(cx, |view, cx| view.install(cx));
+            // Like History, Stock cannot switch pages itself; a row click opens
+            // the document that posted the item's latest stock movement.
+            let shell = cx.weak_entity();
+            self.stock.update(cx, |view, _cx| {
+                view.set_open_document_handler(Rc::new(move |kind, document_id, window, cx| {
+                    shell
+                        .update(cx, |shell, cx| {
+                            shell.open_history_document(kind, document_id, window, cx);
+                        })
+                        .ok();
+                }));
+            });
+        }
+        if !self.item_search_installed {
+            self.item_search_installed = true;
+            self.item_search
+                .update(cx, |view, cx| view.install(cx));
+            let shell = cx.weak_entity();
+            self.item_search.update(cx, |view, _cx| {
+                view.set_open_document_handler(Rc::new(move |kind, document_id, window, cx| {
+                    shell
+                        .update(cx, |shell, cx| {
+                            shell.open_history_document(kind, document_id, window, cx);
+                        })
+                        .ok();
+                }));
+            });
         }
     }
 
@@ -191,9 +254,13 @@ impl AppShell {
         match self.active_page {
             ShellPage::PurchaseEntry => {
                 self.purchase
+                    .update(cx, |view, cx| view.refresh_today_defaults(cx));
+                self.purchase
                     .update(cx, |view, cx| view.show_entry_page(window, cx));
             }
             ShellPage::SaleEntry => {
+                self.sale
+                    .update(cx, |view, cx| view.refresh_today_defaults(cx));
                 self.sale
                     .update(cx, |view, cx| view.focus_initial(window, cx));
             }
@@ -201,8 +268,16 @@ impl AppShell {
                 self.history
                     .update(cx, |view, cx| view.focus_initial(window, cx));
             }
+            ShellPage::Ledger => {
+                self.ledger
+                    .update(cx, |view, cx| view.focus_initial(window, cx));
+            }
             ShellPage::Stock => {
                 self.stock
+                    .update(cx, |view, cx| view.focus_initial(window, cx));
+            }
+            ShellPage::ItemSearch => {
+                self.item_search
                     .update(cx, |view, cx| view.focus_initial(window, cx));
             }
         }
@@ -215,12 +290,24 @@ impl AppShell {
     fn activate_page(&mut self, page: ShellPage, window: &mut Window, cx: &mut Context<Self>) {
         if page == self.active_page {
             // Clicking the already-active Purchase tab still returns from the
-            // purchase page's Sync/Server panels to the entry workspace.
-            if page == ShellPage::PurchaseEntry {
-                self.purchase
-                    .update(cx, |view, cx| view.show_entry_page(window, cx));
-                cx.notify();
+            // purchase page's Sync/Server panels to the entry workspace, and a
+            // repeated activation rolls an untouched auto bill date forward.
+            match page {
+                ShellPage::PurchaseEntry => {
+                    self.purchase
+                        .update(cx, |view, cx| view.refresh_today_defaults(cx));
+                    self.purchase
+                        .update(cx, |view, cx| view.show_entry_page(window, cx));
+                }
+                ShellPage::SaleEntry => {
+                    self.sale
+                        .update(cx, |view, cx| view.refresh_today_defaults(cx));
+                    self.sale
+                        .update(cx, |view, cx| view.focus_initial(window, cx));
+                }
+                _ => {}
             }
+            cx.notify();
             return;
         }
         self.active_page = page;
@@ -228,9 +315,13 @@ impl AppShell {
         match page {
             ShellPage::PurchaseEntry => {
                 self.purchase
+                    .update(cx, |view, cx| view.refresh_today_defaults(cx));
+                self.purchase
                     .update(cx, |view, cx| view.show_entry_page(window, cx));
             }
             ShellPage::SaleEntry => {
+                self.sale
+                    .update(cx, |view, cx| view.refresh_today_defaults(cx));
                 self.sale
                     .update(cx, |view, cx| view.focus_initial(window, cx));
             }
@@ -240,10 +331,21 @@ impl AppShell {
                 self.history
                     .update(cx, |view, cx| view.focus_initial(window, cx));
             }
+            ShellPage::Ledger => {
+                self.ledger.update(cx, |view, cx| view.refresh(cx));
+                self.ledger
+                    .update(cx, |view, cx| view.focus_initial(window, cx));
+            }
             ShellPage::Stock => {
                 self.stock
                     .update(cx, |view, cx| view.refresh_on_activate(cx));
                 self.stock
+                    .update(cx, |view, cx| view.focus_initial(window, cx));
+            }
+            ShellPage::ItemSearch => {
+                self.item_search
+                    .update(cx, |view, cx| view.refresh_on_activate(cx));
+                self.item_search
                     .update(cx, |view, cx| view.focus_initial(window, cx));
             }
         }
@@ -286,23 +388,26 @@ impl AppShell {
 
     /// Mouse-only page tabs: no focus stops and no key bindings, so the strip
     /// can never take focus from a purchase field or shadow the bill-entry key
-    /// map.
+    /// map. The ☰ pin toggle shares the same rules and sits at the right edge.
     fn render_tab_strip(&self, cx: &mut Context<Self>) -> Div {
         let active = self.active_page;
-        let mut strip = div()
+        let mut tabs = div().flex().flex_row().items_center().gap_1();
+        for page in ShellPage::ALL {
+            tabs = tabs.child(self.render_tab(page, page == active, cx));
+        }
+        div()
             .flex_none()
             .h(px(34.))
             .flex()
             .flex_row()
-            .gap_1()
+            .items_center()
+            .justify_between()
             .px_2()
             .bg(theme::sidebar())
             .border_b_1()
-            .border_color(theme::border());
-        for page in ShellPage::ALL {
-            strip = strip.child(self.render_tab(page, page == active, cx));
-        }
-        strip
+            .border_color(theme::border())
+            .child(tabs)
+            .child(self.render_pin_toggle(cx))
     }
 
     fn render_tab(&self, page: ShellPage, active: bool, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -344,43 +449,120 @@ impl AppShell {
             .child(page.label())
     }
 
-    /// Mouse-only app-level sidebar listing the four views. Like the top tab
-    /// strip it has no focus stops and no key bindings, so it can never shadow
-    /// a page key map or take focus from a field.
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> Div {
-        let active = self.active_page;
-        let mut items = div().flex().flex_col().gap_1();
-        for page in ShellPage::ALL {
-            items = items.child(self.render_sidebar_item(page, page == active, cx));
-        }
+    /// Mouse-only ☰ pin toggle. No focus stop and no key binding, matching every
+    /// other shell control; clicking pins the sliding sidebar open (or unpins).
+    fn render_pin_toggle(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let pinned = self.sidebar_pinned;
         div()
+            .id("shell-sidebar-toggle")
+            .mt_1()
+            .mb(px(2.))
+            .flex()
+            .items_center()
+            .px_2()
+            .rounded_md()
+            .border_1()
+            .border_color(if pinned {
+                theme::border()
+            } else {
+                theme::sidebar()
+            })
+            .bg(if pinned {
+                theme::panel()
+            } else {
+                theme::sidebar()
+            })
+            .text_size(px(12.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(if pinned {
+                theme::accent()
+            } else {
+                theme::ink_soft()
+            })
+            .cursor_pointer()
+            .hover(|this| this.bg(theme::panel()))
+            .on_click(cx.listener(|shell, _: &ClickEvent, _window, cx| {
+                shell.sidebar_pinned = !shell.sidebar_pinned;
+                shell.sidebar_open = shell.sidebar_pinned;
+                cx.notify();
+            }))
+            .child("☰")
+    }
+
+    /// Slide the sidebar out when the cursor reaches the left edge and hide it
+    /// once the cursor travels into the content area. The hysteresis band past
+    /// the sidebar width keeps the rail from flickering at the boundary, and an
+    /// explicit pin (☰ toggle) overrides hover handling entirely. This mirrors
+    /// the purchase page's original rail exactly.
+    fn on_mouse_move(&mut self, _: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        const SIDEBAR_EDGE_REVEAL_PX: f32 = 10.0;
+        const SIDEBAR_WIDTH_PX: f32 = 232.0;
+        const SIDEBAR_HYSTERESIS_PX: f32 = 36.0;
+
+        let x = f32::from(window.mouse_position().x);
+        let open = self.sidebar_pinned
+            || x <= SIDEBAR_EDGE_REVEAL_PX
+            || (self.sidebar_open && x <= SIDEBAR_WIDTH_PX + SIDEBAR_HYSTERESIS_PX);
+        if open != self.sidebar_open {
+            self.sidebar_open = open;
+            cx.notify();
+        }
+    }
+
+    /// Mouse-only app-level sliding sidebar. It lists the four views and, while
+    /// the Purchase entry page is active, the purchase Sync/Server switches.
+    /// Like the top tab strip it has no focus stops and no key bindings, so it
+    /// can never shadow a page key map or take focus from a field. Returns
+    /// `None` while closed so the rail takes no layout space.
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        if !self.sidebar_open {
+            return None;
+        }
+        let active = self.active_page;
+        // Read the purchase page's nav state before the mutable-`cx` item
+        // builders, so the immutable entity borrow ends first.
+        let (on_sync, on_server, server_running) = {
+            let purchase = self.purchase.read(cx);
+            (
+                purchase.on_sync_page(),
+                purchase.on_server_page(),
+                purchase.server_is_running(),
+            )
+        };
+        let mut rail = div()
+            .id("shell-sidebar")
             .flex_none()
             .h_full()
-            .w(px(156.))
+            .w(px(232.))
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_1()
             .px_2()
             .py_3()
             .bg(theme::sidebar())
             .border_r_1()
             .border_color(theme::border())
-            .child(
-                div()
-                    .px_2()
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(theme::ink())
-                    .child("Jainam Book House"),
-            )
-            .child(
-                div()
-                    .px_2()
-                    .text_size(px(9.5))
-                    .text_color(theme::ink_muted())
-                    .child("Inventory views"),
-            )
-            .child(items)
+            .child(sidebar_heading("PAGES"));
+        for page in ShellPage::ALL {
+            rail = rail.child(self.render_sidebar_item(page, page == active, cx));
+        }
+        if active == ShellPage::PurchaseEntry {
+            rail = rail
+                .child(sidebar_heading("PURCHASE"))
+                .child(self.render_purchase_sidebar_item(
+                    PurchaseSidebarAction::Sync,
+                    on_sync,
+                    server_running,
+                    cx,
+                ))
+                .child(self.render_purchase_sidebar_item(
+                    PurchaseSidebarAction::Server,
+                    on_server,
+                    server_running,
+                    cx,
+                ));
+        }
+        Some(rail)
     }
 
     fn render_sidebar_item(
@@ -391,6 +573,7 @@ impl AppShell {
     ) -> Stateful<Div> {
         div()
             .id(SharedString::from(format!("{}-sidebar", page.element_id())))
+            .w_full()
             .flex()
             .items_center()
             .h(px(30.))
@@ -426,6 +609,78 @@ impl AppShell {
             .child(page.label())
     }
 
+    /// Purchase-only Sync/Server rail row. Clicking asks the purchase page to
+    /// show that page (never toggles a visible page closed) through its public
+    /// `show_*_page` helpers.
+    fn render_purchase_sidebar_item(
+        &self,
+        action: PurchaseSidebarAction,
+        active: bool,
+        server_running: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let (label, subtitle, id) = match action {
+            PurchaseSidebarAction::Sync => {
+                ("Sync", "Connect to a sync server", "shell-sidebar-sync")
+            }
+            PurchaseSidebarAction::Server => (
+                "Server",
+                if server_running {
+                    "Running on this device"
+                } else {
+                    "Host a sync server"
+                },
+                "shell-sidebar-server",
+            ),
+        };
+        div()
+            .id(id)
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .border_1()
+            .border_color(if active {
+                theme::accent()
+            } else {
+                theme::border()
+            })
+            .bg(if active {
+                theme::accent_soft()
+            } else {
+                theme::panel()
+            })
+            .text_color(if active {
+                theme::accent()
+            } else {
+                theme::ink_soft()
+            })
+            .text_size(px(12.))
+            .font_weight(FontWeight::MEDIUM)
+            .cursor_pointer()
+            .hover(|this| this.bg(theme::accent_soft()))
+            .on_click(cx.listener(move |shell, _: &ClickEvent, window, cx| {
+                shell.purchase.update(cx, |view, cx| match action {
+                    PurchaseSidebarAction::Sync => view.show_sync_page(window, cx),
+                    PurchaseSidebarAction::Server => view.show_server_page(window, cx),
+                });
+            }))
+            .child(label)
+            .child(
+                div()
+                    .text_size(px(9.5))
+                    .text_color(if active {
+                        theme::accent()
+                    } else {
+                        theme::ink_muted()
+                    })
+                    .child(subtitle.to_string()),
+            )
+    }
+
     /// The single page filling the content area. Only the active page is
     /// rendered; every real page entity stays alive but unmounted on other tabs.
     fn render_active_page(&mut self) -> AnyElement {
@@ -433,7 +688,9 @@ impl AppShell {
             ShellPage::PurchaseEntry => self.purchase.clone().into_any_element(),
             ShellPage::SaleEntry => self.sale.clone().into_any_element(),
             ShellPage::History => self.history.clone().into_any_element(),
+            ShellPage::Ledger => self.ledger.clone().into_any_element(),
             ShellPage::Stock => self.stock.clone().into_any_element(),
+            ShellPage::ItemSearch => self.item_search.clone().into_any_element(),
         }
     }
 }
@@ -447,7 +704,8 @@ impl Render for AppShell {
             .bg(theme::app_bg())
             .text_color(theme::ink())
             .text_size(px(12.))
-            .child(self.render_sidebar(cx))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .children(self.render_sidebar(cx))
             .child(
                 div()
                     .flex_1()
@@ -466,4 +724,23 @@ impl Render for AppShell {
                     ),
             )
     }
+}
+
+/// Purchase-only entries appended to the shell sidebar while the Purchase entry
+/// page is active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PurchaseSidebarAction {
+    Sync,
+    Server,
+}
+
+/// Small uppercase section label at the top of a sidebar group.
+fn sidebar_heading(label: &'static str) -> Div {
+    div()
+        .px_2()
+        .pb_1()
+        .text_size(px(9.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme::ink_muted())
+        .child(label)
 }

@@ -40,6 +40,12 @@ impl PurchaseEntryView {
             self.focus_field(FocusField::Date, window, cx);
             return;
         }
+        if let Some(message) =
+            bill_completion_blocker(!self.lines.is_empty(), &self.bill_preview(cx))
+        {
+            self.completion_error(message, cx);
+            return;
+        }
         self.sync_default_payment_amounts(cx);
         if let PaymentSetValidation::Invalid { message } = self.validate_current_payments(cx) {
             self.completion_error(message, cx);

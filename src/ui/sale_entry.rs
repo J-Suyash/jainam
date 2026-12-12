@@ -26,6 +26,7 @@ use gpui::{
 use jainam_inventory::pricing::{
     self, BillAdjustmentInput, BillAmounts, GstInput, LineAmounts, LineInput, PriceError,
 };
+use jainam_inventory::party_save::{PartyIdentity, PartySavePlan, party_save_plan};
 use jainam_inventory::purchase_date as date;
 use jainam_inventory::purchase_document::{IdentityResolution, PartyDisplay, PurchaseAttribution};
 use jainam_inventory::sale_completion::{CompleteSaleBill, SalePaymentInput};
@@ -85,6 +86,8 @@ enum ButtonStyle {
     Primary,
     Secondary,
     Active,
+    /// Fully green confirmation state for a manual save that just succeeded.
+    Success,
     Disabled,
 }
 
@@ -424,7 +427,7 @@ fn validate_payment_set(
     }
     let Some(payable) = payable else {
         return PaymentSetValidation::Invalid {
-            message: "Add at least one priced item before entering payments.".to_string(),
+            message: "Payments need a valid bill total, but the bill is not valid yet. Fix the item or bill errors first.".to_string(),
         };
     };
     let mut total = rust_decimal::Decimal::ZERO;
@@ -459,6 +462,28 @@ fn validate_payment_set(
         };
     }
     PaymentSetValidation::Valid { total }
+}
+
+/// The real reason completion cannot proceed, checked before the payment set.
+///
+/// [`current_total`] collapses both "no lines" and "the bill preview is
+/// invalid" into `None`. Validating payments first therefore reported the
+/// generic "add a priced item" message whenever any payment row existed, hiding
+/// an unrelated bill error (for example a bill discount larger than the items
+/// total). Returning the bill error first keeps the message actionable.
+fn bill_completion_blocker(has_lines: bool, preview: &BillPreview) -> Option<String> {
+    if !has_lines {
+        return Some(
+            "Add at least one item line before completing this bill. No stock or ledger was posted."
+                .to_string(),
+        );
+    }
+    match preview {
+        BillPreview::Ready(_) => None,
+        BillPreview::Invalid(reason) => Some(format!(
+            "Fix the bill before completing: {reason}. Payments were kept; no stock or ledger was posted."
+        )),
+    }
 }
 
 fn new_payment_row(
@@ -686,6 +711,17 @@ pub struct SaleEntryView {
     customer: CustomerForm,
     customer_party_id: Option<Uuid>,
     customer_linked_name: Option<String>,
+    /// Exact identity this form last saved or linked manually. While it equals
+    /// the current fields the save button stays green and repeated clicks are
+    /// idempotent. Editing an identity field clears it.
+    customer_saved: Option<PartyIdentity>,
+    /// The bill-date text this form auto-filled from the live clock, if the user
+    /// has not edited it. `refresh_today_defaults` rolls the field forward only
+    /// while the current text still equals this value.
+    auto_bill_date: Option<String>,
+    /// Read-only next-sale-number hint shown while the sale-number field is
+    /// blank. Never written into the input; completion allocates separately.
+    sale_number_preview: Option<String>,
     line_form: LineForm,
     lines: Vec<DraftLine>,
     next_seq: u64,
@@ -743,6 +779,9 @@ pub struct SaleEntryView {
     pending_reopen: Option<SaleSearchResult>,
     pending_new_bill: bool,
     pending_duplicate_customer: Option<String>,
+    /// Retained for the explicit duplicate-confirmation path. Exact catalog
+    /// matches now link instead of prompting, so this is currently write-only.
+    #[allow(dead_code)]
     customer_duplicate_confirmed: bool,
     loading_document: bool,
     payment_cash_focus: FocusHandle,
@@ -843,14 +882,19 @@ impl SaleEntryView {
             email: text_input(cx, "Optional email"),
             address: text_input(cx, "Customer address"),
         };
-        if let Some(today) = local_store
+        let initial_today = local_store
             .as_ref()
-            .and_then(|store| store.today_local_date().ok())
-        {
+            .and_then(|store| store.today_local_date().ok());
+        if let Some(today) = &initial_today {
             customer.bill_date.update(cx, |input, cx| {
-                input.set_content(today, cx);
+                input.set_content(today.clone(), cx);
             });
         }
+        let initial_preview = local_store.as_ref().and_then(|store| {
+            store
+                .next_sale_number_preview(initial_today.as_deref().unwrap_or(""))
+                .ok()
+        });
 
         let bill_discount_value = text_input(cx, "0");
         bill_discount_value.update(cx, |input, cx| input.set_content("0", cx));
@@ -870,6 +914,9 @@ impl SaleEntryView {
             customer,
             customer_party_id: None,
             customer_linked_name: None,
+            customer_saved: None,
+            auto_bill_date: initial_today,
+            sale_number_preview: initial_preview,
             line_form,
             lines: Vec::new(),
             next_seq: 1,
@@ -1020,6 +1067,7 @@ impl SaleEntryView {
         }
 
         self.install_observers(cx);
+        self.refresh_sale_number_preview(cx);
         if save_defaults && self.autosave_enabled {
             self.autosave(cx);
         }
@@ -1074,6 +1122,24 @@ impl SaleEntryView {
             .detach();
         }
 
+        // The bill date and sale number both drive the read-only next-invoice
+        // hint. A bill-date change also decides whether midnight rollover may
+        // still move the field: any value that differs from the auto-filled
+        // text marks the date as user/stored and stops the roll.
+        let bill_date = self.customer.bill_date.clone();
+        cx.observe(&bill_date, |this, _, cx| {
+            this.note_bill_date_changed(cx);
+            this.refresh_sale_number_preview(cx);
+            cx.notify();
+        })
+        .detach();
+        let sale_number = self.customer.sale_number.clone();
+        cx.observe(&sale_number, |this, _, cx| {
+            this.refresh_sale_number_preview(cx);
+            cx.notify();
+        })
+        .detach();
+
         // Customer name drives the party autocomplete and clears a stale link
         // the moment the text no longer matches the chosen party.
         let customer_name = self.customer.customer_name.clone();
@@ -1083,6 +1149,23 @@ impl SaleEntryView {
             cx.notify();
         })
         .detach();
+
+        // Every identity-bearing customer field invalidates the green "saved"
+        // state when it changes away from the saved snapshot. A second observer
+        // is used (the generic autosave loop above cannot tell which field
+        // fired) and unrelated edits never reach this path.
+        for entity in [
+            self.customer.customer_name.clone(),
+            self.customer.contact.clone(),
+            self.customer.gstin.clone(),
+            self.customer.email.clone(),
+            self.customer.address.clone(),
+        ] {
+            cx.observe(&entity, |this, _, cx| {
+                this.clear_customer_saved_if_changed(cx);
+            })
+            .detach();
+        }
 
         // Item name drives the item autocomplete and clears a stale catalog link
         // on free typing so two same-named items stay distinct.
@@ -1240,7 +1323,10 @@ impl SaleEntryView {
             match draft_line_amounts(line) {
                 Ok(amounts) => line_amounts.push(amounts),
                 Err(error) => {
-                    return BillPreview::Invalid(format!("Line #{} — {error}", line.seq));
+                    let display_number = self
+                        .display_line_number(line.seq)
+                        .unwrap_or(line.seq as usize);
+                    return BillPreview::Invalid(format!("Line #{display_number} — {error}"));
                 }
             }
         }
@@ -1543,6 +1629,7 @@ impl SaleEntryView {
             if query != linked {
                 self.customer_linked_name = None;
                 self.customer_party_id = None;
+                self.customer_saved = None;
             }
         }
         if query.is_empty() || self.customer_linked_name.is_some() {
@@ -1583,10 +1670,38 @@ impl SaleEntryView {
         self.customer_highlight = 0;
     }
 
+    /// The current identity-bearing customer fields, trimmed. Used to decide
+    /// whether a repeat save is a no-op and whether the green saved state is
+    /// still valid.
+    fn customer_identity(&self, cx: &App) -> PartyIdentity {
+        let name = self.customer.customer_name.read(cx).content().to_string();
+        let phone = self.customer.contact.read(cx).content().to_string();
+        let gstin = self.customer.gstin.read(cx).content().to_string();
+        let email = self.customer.email.read(cx).content().to_string();
+        let address = self.customer.address.read(cx).content().to_string();
+        PartyIdentity::from_parts(&name, &phone, &gstin, &email, &address)
+    }
+
+    /// Drop the green "saved" state the moment any identity-bearing field
+    /// differs from the saved snapshot. Unrelated edits (sale number, bill
+    /// date, line items) never reach this path.
+    fn clear_customer_saved_if_changed(&mut self, cx: &mut Context<Self>) {
+        let Some(saved) = self.customer_saved.clone() else {
+            return;
+        };
+        if self.customer_identity(cx) != saved {
+            self.customer_saved = None;
+            cx.notify();
+        }
+    }
+
     fn select_customer(&mut self, index: usize, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(party) = self.customer_matches.get(index).cloned() else {
             return;
         };
+        // Selecting a linked party is an explicit identity change; the green
+        // saved state belongs to the previous form identity.
+        self.customer_saved = None;
         self.customer_party_id = Some(party.party_id);
         self.customer_linked_name = Some(party.name.clone());
         self.customer
@@ -1683,6 +1798,10 @@ impl SaleEntryView {
         let gstin = optional_catalog_text(&self.customer.gstin.read(cx).content());
         let email = optional_catalog_text(&self.customer.email.read(cx).content());
 
+        // An exact catalog match (same name AND whole contact set) is linked
+        // rather than duplicated, and an unchanged repeat click on the green
+        // button is a no-op. Same-name customers with different contact
+        // details remain separate records and are still created.
         let existing = {
             let store = self
                 .local_store
@@ -1690,11 +1809,8 @@ impl SaleEntryView {
                 .expect("local store checked above");
             store.search_purchase_parties(&name, 20)
         };
-        let same_name_count = match &existing {
-            Ok(matches) => matches
-                .iter()
-                .filter(|matched| same_party_name(&matched.name, &name))
-                .count(),
+        let matches = match existing {
+            Ok(matches) => matches,
             Err(error) => {
                 self.status = format!(
                     "Could not check existing customer names: {error}. No customer was created; entered values were kept."
@@ -1705,33 +1821,63 @@ impl SaleEntryView {
                 return;
             }
         };
-
-        if !self.customer_duplicate_confirmed {
-            let exact_duplicate = match &existing {
-                Ok(matches) => matches.iter().find(|matched| {
-                    same_party_name(&matched.name, &name)
-                        && same_party_details(
-                            matched,
-                            phone.as_deref(),
-                            gstin.as_deref(),
-                            email.as_deref(),
-                            address.as_deref(),
-                        )
-                }),
-                Err(_) => None,
-            };
-            if let Some(matched) = exact_duplicate {
-                self.pending_duplicate_customer = Some(matched.name.clone());
-                self.status = format!(
-                    "Customer \"{matched_name}\" already exists with the same contact details (id {id}). Save a duplicate anyway?",
-                    matched_name = matched.name,
-                    id = &matched.party_id.to_string()[..8]
-                );
-                self.status_kind = StatusKind::Warning;
+        let same_name_count = matches
+            .iter()
+            .filter(|matched| same_party_name(&matched.name, &name))
+            .count();
+        let current_identity = PartyIdentity::from_parts(
+            &name,
+            phone.as_deref().unwrap_or(""),
+            gstin.as_deref().unwrap_or(""),
+            email.as_deref().unwrap_or(""),
+            address.as_deref().unwrap_or(""),
+        );
+        match party_save_plan(
+            self.customer_saved.as_ref(),
+            &current_identity,
+            &matches,
+        ) {
+            PartySavePlan::AlreadySaved => {
+                self.customer_duplicate_confirmed = false;
+                self.pending_duplicate_customer = None;
                 self.form_error = None;
+                self.status = format!(
+                    "Customer \"{name}\" is already saved to the catalog and linked to this bill. No duplicate was created."
+                );
+                self.status_kind = StatusKind::Info;
+                self.show_toast(
+                    format!("Customer \"{name}\" is already saved · no duplicate created."),
+                    StatusKind::Info,
+                    cx,
+                );
+                self.autosave(cx);
                 cx.notify();
                 return;
             }
+            PartySavePlan::LinkExisting { party_id } => {
+                // Reuse the existing party instead of inserting a second row.
+                self.customer_party_id = Some(party_id);
+                self.customer_linked_name = Some(name.clone());
+                self.customer_saved = Some(current_identity.clone());
+                self.customer_duplicate_confirmed = false;
+                self.pending_duplicate_customer = None;
+                self.form_error = None;
+                self.status = format!(
+                    "Customer \"{name}\" already exists in the catalog (id {}); linked it to this bill instead of creating a duplicate.",
+                    &party_id.to_string()[..8]
+                );
+                self.status_kind = StatusKind::Info;
+                self.show_toast(
+                    format!("Customer \"{name}\" already existed · linked to this bill."),
+                    StatusKind::Info,
+                    cx,
+                );
+                self.refresh_customer_matches(cx);
+                self.autosave(cx);
+                cx.notify();
+                return;
+            }
+            PartySavePlan::Create => {}
         }
 
         let actor = AuditActor {
@@ -1766,6 +1912,7 @@ impl SaleEntryView {
         };
         self.customer_party_id = Some(created_id);
         self.customer_linked_name = Some(name.clone());
+        self.customer_saved = Some(current_identity);
         self.customer_duplicate_confirmed = false;
 
         let searchable = {
@@ -2180,6 +2327,7 @@ impl SaleEntryView {
             .get("party_id")
             .and_then(Value::as_str)
             .and_then(|text| Uuid::parse_str(text).ok());
+        self.customer_saved = None;
         set_text(
             &self.customer.sale_number,
             str_at(&customer, "sale_number"),
@@ -2187,6 +2335,8 @@ impl SaleEntryView {
         );
         let stored_bill_date = str_at(&customer, "bill_date");
         if !stored_bill_date.trim().is_empty() {
+            // A restored draft keeps its stored date; never let midnight roll it.
+            self.auto_bill_date = None;
             set_text(
                 &self.customer.bill_date,
                 date::display_for_raw(&stored_bill_date),
@@ -2694,6 +2844,120 @@ impl SaleEntryView {
             .unwrap_or_default()
     }
 
+    /// Refresh the read-only next-sale-number hint from the live database.
+    ///
+    /// The hint is shown only while the sale-number field is blank; a typed
+    /// number hides it. A preview failure hides the hint quietly because the
+    /// field stays usable and completion performs its own allocation. The value
+    /// is never written into the input, so showing it never consumes the
+    /// sequence.
+    fn refresh_sale_number_preview(&mut self, cx: &Context<Self>) {
+        let typed = self.customer.sale_number.read(cx).content();
+        if !typed.trim().is_empty() {
+            self.sale_number_preview = None;
+            return;
+        }
+        let Some(store) = self.local_store.as_ref() else {
+            self.sale_number_preview = None;
+            return;
+        };
+        let bill_date = self
+            .customer
+            .bill_date
+            .read(cx)
+            .content()
+            .trim()
+            .to_string();
+        // `next_sale_number_preview` treats a blank/unparseable bill date as
+        // the current UTC fiscal year, matching completion's fallback.
+        self.sale_number_preview = store.next_sale_number_preview(&bill_date).ok();
+    }
+
+    /// A user edit (or a stored document date) that no longer matches the
+    /// auto-filled value clears the rollover marker so midnight never overwrites
+    /// a deliberate date.
+    fn note_bill_date_changed(&mut self, cx: &Context<Self>) {
+        let current = self
+            .customer
+            .bill_date
+            .read(cx)
+            .content()
+            .trim()
+            .to_string();
+        if self.auto_bill_date.as_deref() != Some(current.as_str()) {
+            self.auto_bill_date = None;
+        }
+    }
+
+    /// Roll the auto-filled bill date and the untouched saved-sale search range
+    /// forward to the live business day. Loaded/restored documents keep their
+    /// stored date because their marker is cleared on load. Called by the shell
+    /// whenever the Sale page is activated, and safe to call at any time.
+    pub fn refresh_today_defaults(&mut self, cx: &mut Context<Self>) {
+        let today = self
+            .local_store
+            .as_ref()
+            .and_then(|store| store.today_local_date().ok());
+        self.roll_auto_bill_date(today.as_deref(), cx);
+        self.refresh_sale_number_preview(cx);
+        self.roll_auto_search_range(today.as_deref(), cx);
+        cx.notify();
+    }
+
+    fn roll_auto_bill_date(&mut self, today: Option<&str>, cx: &mut Context<Self>) {
+        let Some(auto) = self.auto_bill_date.clone() else {
+            return;
+        };
+        let current = self
+            .customer
+            .bill_date
+            .read(cx)
+            .content()
+            .trim()
+            .to_string();
+        if current != auto {
+            self.auto_bill_date = None;
+            return;
+        }
+        let Some(today) = today else {
+            return;
+        };
+        if today != auto {
+            self.auto_bill_date = Some(today.to_string());
+            self.customer
+                .bill_date
+                .update(cx, |input, cx| input.set_content(today.to_string(), cx));
+        }
+    }
+
+    /// Saved-sale search defaults to today at install. If the user has not
+    /// touched that range (both bounds still equal the cached `search_today`),
+    /// move it to the current day so an overnight session does not keep showing
+    /// yesterday. A user-set range is never changed.
+    fn roll_auto_search_range(&mut self, today: Option<&str>, cx: &mut Context<Self>) {
+        let Some(today) = today else {
+            return;
+        };
+        if self.search_today.is_empty() || self.search_today == today {
+            return;
+        }
+        let range_is_auto = self.search_range_from.as_deref() == Some(self.search_today.as_str())
+            && self.search_range_to.as_deref() == Some(self.search_today.as_str());
+        let fields_are_auto = self.search_from.read(cx).content().trim() == self.search_today
+            && self.search_to.read(cx).content().trim() == self.search_today;
+        if !range_is_auto || !fields_are_auto {
+            return;
+        }
+        self.search_today = today.to_string();
+        self.search_range_from = Some(today.to_string());
+        self.search_range_to = Some(today.to_string());
+        self.search_from
+            .update(cx, |input, cx| input.set_content(today.to_string(), cx));
+        self.search_to
+            .update(cx, |input, cx| input.set_content(today.to_string(), cx));
+        self.refresh_search(cx);
+    }
+
     fn normalize_bill_date(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         let raw = self.customer.bill_date.read(cx).content().to_string();
         match date::normalize(&raw) {
@@ -2740,7 +3004,21 @@ impl SaleEntryView {
     // Line editor actions
     // -----------------------------------------------------------------------
 
+    /// Positional number shown in the line table (top row = 1).
+    ///
+    /// `seq` is the stable persistence identity used by drafts and sync, so it
+    /// keeps climbing as rows are added and removed. The operator should instead
+    /// see a compact 1..n list that matches the rows currently on screen.
+    fn display_line_number(&self, seq: u64) -> Option<usize> {
+        self.lines
+            .iter()
+            .rev()
+            .position(|line| line.seq == seq)
+            .map(|index| index + 1)
+    }
+
     fn remove_line(&mut self, seq: u64, cx: &mut Context<Self>) {
+        let display_number = self.display_line_number(seq).unwrap_or(seq as usize);
         if self.edit_seq == Some(seq) {
             self.edit_seq = None;
             self.editor_backup = None;
@@ -2748,7 +3026,9 @@ impl SaleEntryView {
         }
         self.lines.retain(|line| line.seq != seq);
         self.autosave(cx);
-        self.status = format!("Removed line #{seq} from the session draft. No stock was posted.");
+        self.status = format!(
+            "Removed line #{display_number} from the session draft. No stock was posted."
+        );
         self.status_kind = StatusKind::Info;
         cx.notify();
     }
@@ -2813,8 +3093,9 @@ impl SaleEntryView {
         }
 
         self.form_error = None;
+        let display_number = self.display_line_number(seq).unwrap_or(seq as usize);
         self.status = format!(
-            "Editing line #{seq}. Use Update row to replace it, or Cancel edit to keep the original."
+            "Editing line #{display_number}. Use Update row to replace it, or Cancel edit to keep the original."
         );
         self.status_kind = StatusKind::Info;
         self.focus_edit_field(field, window, cx);
@@ -2877,7 +3158,8 @@ impl SaleEntryView {
             Err(error) => {
                 let (field, message) = (error.field, error.message);
                 self.form_error = Some(message.clone());
-                self.status = format!("Cannot update line #{seq}: {message}");
+                let display_number = self.display_line_number(seq).unwrap_or(seq as usize);
+                self.status = format!("Cannot update line #{display_number}: {message}");
                 self.status_kind = StatusKind::Error;
                 self.focus_field(field, window, cx);
                 cx.notify();
@@ -2926,8 +3208,9 @@ impl SaleEntryView {
             self.editor_backup = None;
             self.reset_editor_inputs(cx);
             self.form_error = None;
+            let display_number = self.display_line_number(seq).unwrap_or(seq as usize);
             self.status = format!(
-                "Updated line #{seq}: {}, saved in one draft write.{warnings}{relinked_note} No stock was posted.",
+                "Updated line #{display_number}: {}, saved in one draft write.{warnings}{relinked_note} No stock was posted.",
                 pricing::currency(amounts.total)
             );
             self.status_kind = if warnings.is_empty() {
@@ -2942,9 +3225,11 @@ impl SaleEntryView {
                 .autosave_error
                 .clone()
                 .unwrap_or_else(|| "local sale draft store unavailable".to_string());
-            self.form_error = Some(format!("Line #{seq} was not updated: {detail}"));
+            let display_number = self.display_line_number(seq).unwrap_or(seq as usize);
+            self.form_error =
+                Some(format!("Line #{display_number} was not updated: {detail}"));
             self.status = format!(
-                "Line #{seq} was not updated: the local save failed ({detail}). The original line and your edits are both retained; nothing was posted."
+                "Line #{display_number} was not updated: the local save failed ({detail}). The original line and your edits are both retained; nothing was posted."
             );
             self.status_kind = StatusKind::Warning;
         }
@@ -2992,8 +3277,9 @@ impl SaleEntryView {
         if saved {
             self.reset_editor_inputs(cx);
             self.item_matches.clear();
+            let display_number = self.display_line_number(seq).unwrap_or(seq as usize);
             self.status = format!(
-                "Added line #{seq}: {}, saved locally in one draft write.{warnings} No stock was posted.",
+                "Added line #{display_number}: {}, saved locally in one draft write.{warnings} No stock was posted.",
                 pricing::currency(amounts.total)
             );
             self.status_kind = if warnings.is_empty() {
@@ -3009,9 +3295,9 @@ impl SaleEntryView {
                 .autosave_error
                 .clone()
                 .unwrap_or_else(|| "local sale draft store unavailable".to_string());
-            self.form_error = Some(format!("Line #{seq} was not added: {detail}"));
+            self.form_error = Some(format!("The line was not added: {detail}"));
             self.status = format!(
-                "Line #{seq} was not added: the local save is unavailable or failed ({detail}). Entered values were kept. No stock was posted and the row is not recorded."
+                "The line was not added: the local save is unavailable or failed ({detail}). Entered values were kept. No stock was posted and the row is not recorded."
             );
             self.status_kind = StatusKind::Warning;
         }
@@ -3088,8 +3374,11 @@ impl SaleEntryView {
 
         self.customer_party_id = None;
         self.customer_linked_name = None;
+        self.customer_saved = None;
+        let today = self.today_text();
+        self.auto_bill_date = (!today.trim().is_empty()).then_some(today.clone());
         set_text(&self.customer.sale_number, "", cx);
-        set_text(&self.customer.bill_date, self.today_text(), cx);
+        set_text(&self.customer.bill_date, today, cx);
         set_text(&self.customer.customer_name, "", cx);
         set_text(&self.customer.contact, "", cx);
         set_text(&self.customer.gstin, "", cx);
@@ -3113,6 +3402,7 @@ impl SaleEntryView {
         self.customer_error = None;
         self.item_error = None;
         self.loading_document = false;
+        self.refresh_sale_number_preview(cx);
 
         let snapshot = new_bill_snapshot(self.build_snapshot(cx), self.document_id);
         let persisted = self.persist_snapshot(snapshot.clone());
@@ -3414,6 +3704,10 @@ impl SaleEntryView {
         self.bill_discount_mode = capture.adjustment.discount_mode;
 
         self.customer_party_id = capture.customer.party_id;
+        self.customer_saved = None;
+        // An opened document keeps its stored bill date. Clearing the marker
+        // means a later page activation or midnight rollover never moves it.
+        self.auto_bill_date = None;
         let (display_name, display_contact, display_address, display_gstin, display_email) =
             match &loaded.party_display {
                 PartyDisplay::Linked {
@@ -3487,6 +3781,7 @@ impl SaleEntryView {
 
         self.load_completion_for_document(cx);
         self.loading_document = false;
+        self.refresh_sale_number_preview(cx);
         self.autosave(cx);
         self.baseline_snapshot = Some(self.build_snapshot(cx));
         self.status = if self.completed_revision.is_some() {
@@ -3927,23 +4222,6 @@ fn same_party_name(left: &str, right: &str) -> bool {
     left.trim().eq_ignore_ascii_case(right.trim())
 }
 
-fn same_party_details(
-    matched: &jainam_inventory::storage::CatalogPartyMatch,
-    phone: Option<&str>,
-    gstin: Option<&str>,
-    email: Option<&str>,
-    address: Option<&str>,
-) -> bool {
-    let equal = |stored: &str, typed: Option<&str>| match typed {
-        Some(typed) => !typed.trim().is_empty() && stored.trim().eq_ignore_ascii_case(typed.trim()),
-        None => stored.trim().is_empty(),
-    };
-    equal(&matched.phone, phone)
-        && equal(&matched.gstin, gstin)
-        && equal(&matched.email, email)
-        && equal(&matched.address, address)
-}
-
 const LOCAL_DB_UNAVAILABLE_TITLE: &str = "Local inventory database could not be opened";
 
 fn local_inventory_db_label(available: bool) -> &'static str {
@@ -4249,6 +4527,51 @@ mod tests {
     }
 
     #[test]
+    fn bill_errors_are_reported_before_payment_validation() {
+        let invalid = bill_completion_blocker(
+            true,
+            &BillPreview::Invalid(
+                "Bill discount cannot exceed the amount being discounted".to_string(),
+            ),
+        )
+        .expect("an invalid bill blocks completion");
+        assert!(invalid.contains("Bill discount cannot exceed the amount being discounted"));
+        assert!(!invalid.contains("priced item"));
+
+        let empty = bill_completion_blocker(false, &BillPreview::Invalid("ignored".to_string()))
+            .expect("a bill with no lines blocks completion");
+        assert!(empty.contains("at least one item line"));
+
+        let ready = BillPreview::Ready(BillAmounts {
+            items_total: rust_decimal::Decimal::from(100),
+            item_gst: rust_decimal::Decimal::ZERO,
+            bill_discount: rust_decimal::Decimal::ZERO,
+            freight: rust_decimal::Decimal::ZERO,
+            roundoff: rust_decimal::Decimal::ZERO,
+            precision_adjustment: rust_decimal::Decimal::ZERO,
+            payable: rust_decimal::Decimal::from(100),
+        });
+        assert!(bill_completion_blocker(true, &ready).is_none());
+    }
+
+    #[test]
+    fn payment_validation_reports_an_unavailable_bill_total() {
+        let values = [PaymentValue {
+            payment_id: Uuid::new_v4(),
+            method: PaymentMethod::Cash,
+            amount: "10".to_string(),
+            reference: String::new(),
+        }];
+        match validate_payment_set(&values, None) {
+            PaymentSetValidation::Invalid { message } => {
+                assert!(message.contains("valid bill total"));
+                assert!(!message.contains("priced item"));
+            }
+            other => panic!("expected invalid, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn editor_content_and_dangling_edit_guards() {
         let mut snapshot = json!({
             "line_form": {
@@ -4312,5 +4635,6 @@ mod tests {
         assert_eq!(payment_mode_label(PaymentMode::Credit), "Credit");
         assert!(!button_is_interactive(ButtonStyle::Disabled));
         assert!(button_is_interactive(ButtonStyle::Primary));
+        assert!(button_is_interactive(ButtonStyle::Success));
     }
 }

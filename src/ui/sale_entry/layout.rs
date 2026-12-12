@@ -362,6 +362,7 @@ impl SaleEntryView {
                 .is_some();
         let catalog_available = self.local_store.is_some();
         let can_save_customer = customer_name_ready && catalog_available;
+        let customer_saved_now = self.customer_saved.is_some();
         panel()
             .child(
                 div()
@@ -438,6 +439,7 @@ impl SaleEntryView {
                         cx,
                     )),
             )
+            .child(self.render_sale_number_hint())
             .children(self.show_customer_details.then(|| {
                 div()
                     .flex()
@@ -480,7 +482,9 @@ impl SaleEntryView {
                         }),
                         self.customer_create_focus.clone(),
                         ButtonAction::CreateCustomer,
-                        if can_save_customer {
+                        if customer_saved_now {
+                            ButtonStyle::Success
+                        } else if can_save_customer {
                             ButtonStyle::Secondary
                         } else {
                             ButtonStyle::Disabled
@@ -504,6 +508,25 @@ impl SaleEntryView {
                             }),
                     ),
             )
+    }
+
+    /// Fixed-height muted hint under the customer row. The height is reserved
+    /// even when no preview is available, so the form never jumps as the user
+    /// types the sale number or changes the bill date. The text is read-only and
+    /// never written into the sale-number input.
+    fn render_sale_number_hint(&self) -> Div {
+        let text = self
+            .sale_number_preview
+            .as_deref()
+            .map(|number| format!("Next invoice: {number}"))
+            .unwrap_or_default();
+        div()
+            .h(px(14.))
+            .flex()
+            .items_center()
+            .text_size(px(9.5))
+            .text_color(theme::ink_muted())
+            .child(text)
     }
 
     fn render_customer_suggestions(&self, cx: &mut Context<Self>) -> Option<Div> {
@@ -1023,7 +1046,7 @@ impl SaleEntryView {
             .flex()
             .flex_col()
             .child(header)
-            .children(self.lines.iter().rev().map(|line| {
+            .children(self.lines.iter().rev().enumerate().map(|(row_index, line)| {
                 let editing = self.edit_seq == Some(line.seq);
                 div()
                     .flex()
@@ -1036,7 +1059,7 @@ impl SaleEntryView {
                         line.seq,
                         "seq",
                         EditField::Name,
-                        line.seq.to_string(),
+                        (row_index + 1).to_string(),
                         SEQ_WIDTH,
                         false,
                         cx,
@@ -1123,8 +1146,12 @@ impl SaleEntryView {
                 )
             });
 
+        // Mirror the purchase workspace: the page-level content scroll is the
+        // ONLY vertical scroll container. The sale table grows with its rows
+        // and keeps only horizontal scrolling, so one wheel event is handled by
+        // one vertical ancestor.
         div()
-            .flex_1()
+            .flex_none()
             .min_h(px(96.))
             .min_w_0()
             .flex()
@@ -1155,10 +1182,7 @@ impl SaleEntryView {
             .child(
                 div()
                     .id("sale-workspace-table-scroll")
-                    .flex_1()
-                    .min_h_0()
                     .min_w_0()
-                    .overflow_y_scroll()
                     .child(
                         div()
                             .flex()
@@ -1631,42 +1655,54 @@ impl SaleEntryView {
 
     pub(super) fn render_toast(&self) -> Option<Div> {
         let toast = self.toast.as_ref()?;
-        let (fg, bg, border) = match toast.kind {
-            StatusKind::Info => (theme::accent(), theme::accent_soft(), theme::accent()),
-            StatusKind::Warning => (theme::warning(), theme::warning_soft(), theme::warning()),
-            StatusKind::Error => (theme::danger(), theme::danger_soft(), theme::danger()),
+        let (bg, border, label) = match toast.kind {
+            // A successful manual save is the green success variant.
+            StatusKind::Info => (theme::success(), theme::success_hover(), "Saved"),
+            StatusKind::Warning => (theme::warning(), theme::warning(), "Warning"),
+            StatusKind::Error => (theme::danger(), theme::danger(), "Error"),
         };
+        let ink = theme::white();
         Some(
             div()
                 .absolute()
-                .right(px(16.))
-                .bottom(px(64.))
-                .max_w(px(380.))
+                .right(px(20.))
+                .bottom(px(72.))
+                .w(px(420.))
+                .max_w(px(460.))
                 .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .px_3()
-                .py_2()
-                .rounded_md()
+                .flex_col()
+                .gap_1()
+                .px(px(16.))
+                .py(px(14.))
+                .rounded_lg()
                 .border_1()
                 .border_color(border)
                 .bg(bg)
-                .shadow_lg()
+                .text_color(ink)
+                .shadow_xl()
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(ink)
+                        .opacity(0.82)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.5))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(fg)
+                        .text_color(ink)
+                        .whitespace_normal()
                         .child(toast.message.clone()),
                 )
-                .children((toast.kind != StatusKind::Error).then(|| {
+                .child(
                     div()
-                        .text_size(px(9.))
-                        .text_color(fg)
-                        .opacity(0.7)
-                        .child("saved locally")
-                })),
+                        .text_size(px(10.))
+                        .text_color(ink)
+                        .opacity(0.78)
+                        .child("Saved locally · this confirmation closes automatically"),
+                ),
         )
     }
 
@@ -1962,6 +1998,12 @@ impl SaleEntryView {
                 theme::accent(),
                 theme::accent(),
                 theme::accent_soft_2(),
+            ),
+            ButtonStyle::Success => (
+                theme::success(),
+                theme::success_ink(),
+                theme::success(),
+                theme::success_hover(),
             ),
             ButtonStyle::Disabled => (
                 theme::panel_alt(),

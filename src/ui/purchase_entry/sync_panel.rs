@@ -208,6 +208,12 @@ impl SyncPanelState {
         }
     }
 
+    /// Focus the server URL field, used when the shell's Sync row opens the
+    /// page and the operator's next action is editing the address.
+    pub(super) fn focus_server(&self, window: &mut Window, cx: &App) {
+        window.focus(&self.server.read(cx).handle());
+    }
+
     fn is_busy(&self) -> bool {
         self.busy.is_some()
     }

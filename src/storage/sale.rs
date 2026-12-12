@@ -44,6 +44,7 @@ use crate::sale_document::{
     SaleCalculationSnapshot, SaleCapture, SaleLineCapture,
     compute_calculation as compute_sale_calculation,
 };
+use crate::sale_number::{self, FiscalPeriod};
 
 /// Dedicated database-local counter for sale operation order. It is advanced
 /// inside the same transaction as the save, so a rolled-back save leaves it
@@ -51,10 +52,16 @@ use crate::sale_document::{
 const SALE_SEQUENCE_COUNTER_NAME: &str = "sale_operation";
 
 /// Dedicated database-local counter for auto-allocated sale numbers. Migration
-/// 0006 seeds only the operation counter; this row is created lazily by the
-/// first completion that needs it, inside the completion transaction, so a
-/// rolled-back allocation leaves no row and no consumed number behind.
-const SALE_NUMBER_COUNTER_NAME: &str = "sale_number";
+/// 0006 seeds only the operation counter; these rows are created lazily by the
+/// first completion that needs a fiscal year, inside the completion
+/// transaction, so a rolled-back allocation leaves no row and no consumed
+/// number behind.
+///
+/// The counter is **per fiscal year**: the full name is this prefix plus the
+/// fiscal-year label, for example `sale_number:25-26`. Different fiscal years
+/// therefore keep independent sequences, and a new fiscal year starts at
+/// `00001` without touching the previous year's counter.
+const SALE_NUMBER_COUNTER_PREFIX: &str = "sale_number:";
 
 /// Marker stored on each serialized sale pending operation. Deliberately
 /// separate from the purchase marker so the two seams can evolve
@@ -565,20 +572,26 @@ impl LocalStore {
         // 7. Upsert the current document row. `sale_number` is stored raw;
         //    blank is legal on drafts (the unique index is partial over
         //    non-blank text). `current_completed_revision` stays NULL until a
-        //    completion sets it.
+        //    completion sets it. Fiscal year/quarter are derived from this
+        //    revision's bill date for filtering; the quarter is internal
+        //    metadata and never enters the sale number. A blank/unparseable
+        //    date leaves both NULL.
         let saved_total = snapshot
             .as_ref()
             .map(|snapshot| snapshot.bill.payable.clone());
         let capture = &request.capture;
         let customer = &capture.customer;
+        let fiscal = sale_period_for_bill_date(&capture.bill_date);
+        let fiscal_year_start = fiscal.map(|period| i64::from(period.start_year));
+        let fiscal_quarter = fiscal.map(|period| i64::from(period.quarter));
         if parent_revision.is_none() {
             transaction.execute(
                 "INSERT INTO sale_documents
                     (id, customer_party_id, sale_number, bill_date, payment_mode,
                      customer_name_text, customer_contact_text, customer_address_text,
                      customer_gstin_text, customer_email_text, current_revision, saved_total,
-                     created_at_ms, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
+                     fiscal_year_start, fiscal_quarter, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)",
                 params![
                     document_id.to_string(),
                     customer.party_id.map(|id| id.to_string()),
@@ -592,6 +605,8 @@ impl LocalStore {
                     customer.email.as_str(),
                     new_revision,
                     saved_total.as_deref(),
+                    fiscal_year_start,
+                    fiscal_quarter,
                     now,
                 ],
             )?;
@@ -609,7 +624,9 @@ impl LocalStore {
                     customer_email_text = ?10,
                     current_revision = ?11,
                     saved_total = ?12,
-                    updated_at_ms = ?13
+                    fiscal_year_start = ?13,
+                    fiscal_quarter = ?14,
+                    updated_at_ms = ?15
                  WHERE id = ?1",
                 params![
                     document_id.to_string(),
@@ -624,6 +641,8 @@ impl LocalStore {
                     customer.email.as_str(),
                     new_revision,
                     saved_total.as_deref(),
+                    fiscal_year_start,
+                    fiscal_quarter,
                     now,
                 ],
             )?;
@@ -1029,16 +1048,55 @@ impl LocalStore {
         Ok(receipt)
     }
 
+    /// The next auto sale number for the fiscal year of `bill_date`, without
+    /// consuming it.
+    ///
+    /// This mirrors completion's allocation exactly: the same per-fiscal-year
+    /// counter (`sale_number:25-26`), the same `JBH/YY-YY/NNNNN` formatting,
+    /// and the same fallback to the current UTC date's fiscal year when the
+    /// bill date is blank or unparseable. It only reads, so a UI can show the
+    /// number while the operator types; a later blank-number completion
+    /// allocates that same value unless another writer consumes it first.
+    ///
+    /// The internal quarter is never part of the returned string. Use
+    /// [`Self::sale_fiscal_period`] when the UI needs the quarter tag.
+    pub fn next_sale_number_preview(&self, bill_date: &str) -> Result<String, StorageError> {
+        let period = sale_period_or_current(bill_date);
+        let counter_name = sale_number_counter_name(period.start_year);
+        let next: i64 = self
+            .connection
+            .query_row(
+                "SELECT next_value FROM sale_sequence_counters WHERE counter_name = ?1",
+                [counter_name.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(1);
+        sale_number::try_format_sale_number(period.start_year, next).map_err(|_| {
+            StorageError::InvalidInput("sale number sequence exceeded 99999 for this fiscal year")
+        })
+    }
+
+    /// Fiscal year start and internal quarter (`1..=4`) for a bill date.
+    ///
+    /// Returns `None` for blank or unparseable text. The quarter is metadata
+    /// for filtering/display only; it must never be appended to a sale number
+    /// or printed on an invoice.
+    pub fn sale_fiscal_period(&self, bill_date: &str) -> Option<FiscalPeriod> {
+        sale_period_for_bill_date(bill_date)
+    }
+
     /// Shared completion seam: the caller owns the encompassing transaction,
     /// so sync apply can wrap catalog ensure + completion + seen marker
     /// atomically. Mirrors `complete_purchase_bill_in_tx` minus everything
     /// GST-specific, with three sale-specific behaviors:
     ///
-    /// * a blank capture sale number is auto-allocated from the dedicated
-    ///   `sale_number` counter row before the duplicate check; a rolled-back
-    ///   completion returns the number, and a replayed command returns the
-    ///   stored receipt (the idempotency canonical is the raw pre-allocation
-    ///   request, so an unchanged retry with a blank number replays);
+    /// * a blank capture sale number is auto-allocated from the
+    ///   per-fiscal-year `sale_number:<YY-YY>` counter row before the duplicate
+    ///   check; a rolled-back completion returns the number, and a replayed
+    ///   command returns the stored receipt (the idempotency canonical is the
+    ///   raw pre-allocation request, so an unchanged retry with a blank number
+    ///   replays);
     /// * the queued pending operation carries the *allocated* number (and the
     ///   normalized bill date), so every replica applies the same sale number
     ///   instead of allocating its own;
@@ -1136,25 +1194,15 @@ impl LocalStore {
             ensure_item_exists(transaction, item)?;
         }
         // Auto-allocate the sale number when the capture text is blank. The
-        // counter row is seeded inside this transaction, so the allocation is
-        // rollback-safe and replayed commands never consume a number.
+        // number is a fiscal-year invoice number (`JBH/YY-YY/NNNNN`) allocated
+        // from a counter keyed by the bill date's fiscal year. The counter row
+        // is seeded inside this transaction, so the allocation is rollback-safe
+        // and replayed commands never consume a number. A blank/unparseable
+        // bill date falls back to the current UTC date only for choosing the
+        // fiscal year; the stored bill-date text is not rewritten.
         if request.capture.sale_number.trim().is_empty() {
-            transaction.execute(
-                "INSERT INTO sale_sequence_counters(counter_name, next_value) VALUES (?1, 1)
-                 ON CONFLICT(counter_name) DO NOTHING",
-                [SALE_NUMBER_COUNTER_NAME],
-            )?;
-            let next: i64 = transaction.query_row(
-                "SELECT next_value FROM sale_sequence_counters WHERE counter_name = ?1",
-                [SALE_NUMBER_COUNTER_NAME],
-                |row| row.get(0),
-            )?;
-            transaction.execute(
-                "UPDATE sale_sequence_counters SET next_value = next_value + 1
-                 WHERE counter_name = ?1",
-                [SALE_NUMBER_COUNTER_NAME],
-            )?;
-            request.capture.sale_number = next.to_string();
+            request.capture.sale_number =
+                allocate_sale_number_in_tx(transaction, &request.capture.bill_date)?;
         }
         let duplicate_warnings = duplicate_sale_number_warnings(
             transaction,
@@ -1414,6 +1462,62 @@ impl LocalStore {
 // ---------------------------------------------------------------------------
 // Save helpers
 // ---------------------------------------------------------------------------
+
+/// Counter key for one fiscal year, for example `sale_number:25-26`.
+fn sale_number_counter_name(fiscal_year_start: i32) -> String {
+    format!(
+        "{SALE_NUMBER_COUNTER_PREFIX}{}",
+        sale_number::fiscal_year_label(fiscal_year_start)
+    )
+}
+
+/// Fiscal period (year start + internal quarter) for stored bill-date text.
+/// `None` when the text is blank or not a real calendar date.
+fn sale_period_for_bill_date(raw: &str) -> Option<FiscalPeriod> {
+    crate::purchase_date::parse_day_first(raw)
+        .ok()
+        .map(sale_number::fiscal_period)
+}
+
+/// Bill-date period with a documented fallback to the current UTC date when the
+/// text is blank or unparseable. Allocation/preview only; the stored bill-date
+/// text itself is never rewritten here.
+fn sale_period_or_current(raw: &str) -> FiscalPeriod {
+    sale_period_for_bill_date(raw).unwrap_or_else(|| {
+        sale_number::fiscal_period(sale_number::civil_date_from_unix_millis(now_ms()))
+    })
+}
+
+/// Allocate the next sale number for the bill date's fiscal year inside the
+/// caller's transaction. The counter row is seeded lazily, so a rolled-back
+/// completion leaves no row and no consumed number behind. Replayed commands
+/// return their stored receipt before this function is reached.
+fn allocate_sale_number_in_tx(
+    transaction: &Transaction<'_>,
+    bill_date: &str,
+) -> Result<String, StorageError> {
+    let period = sale_period_or_current(bill_date);
+    let counter_name = sale_number_counter_name(period.start_year);
+    transaction.execute(
+        "INSERT INTO sale_sequence_counters(counter_name, next_value) VALUES (?1, 1)
+         ON CONFLICT(counter_name) DO NOTHING",
+        [counter_name.as_str()],
+    )?;
+    let next: i64 = transaction.query_row(
+        "SELECT next_value FROM sale_sequence_counters WHERE counter_name = ?1",
+        [counter_name.as_str()],
+        |row| row.get(0),
+    )?;
+    let formatted = sale_number::try_format_sale_number(period.start_year, next).map_err(|_| {
+        StorageError::InvalidInput("sale number sequence exceeded 99999 for this fiscal year")
+    })?;
+    transaction.execute(
+        "UPDATE sale_sequence_counters SET next_value = next_value + 1
+         WHERE counter_name = ?1",
+        [counter_name.as_str()],
+    )?;
+    Ok(formatted)
+}
 
 /// Decode one stored sale capture. Used for the parent-revision diff so the
 /// recorded changes compare raw entered text across revisions.
@@ -2816,8 +2920,9 @@ mod tests {
 
         // Blank numbers auto-allocate and never warn against each other. The
         // counter is untouched by the "S-DUP" completion (user text), so the
-        // first allocation is "1".
-        for expected in ["1", "2"] {
+        // first allocation is the first fiscal-year number for the fixture's
+        // 10/12/2026 bill date (FY 2026-27).
+        for expected in ["JBH/26-27/00001", "JBH/26-27/00002"] {
             let receipt = store
                 .complete_sale_bill(sale_completion_request(
                     Uuid::new_v4(),
@@ -3091,7 +3196,7 @@ mod tests {
             scalar(
                 &store,
                 "SELECT COUNT(*) FROM sale_sequence_counters
-                 WHERE counter_name = 'sale_number'"
+                 WHERE counter_name LIKE 'sale_number:%'"
             ),
             0,
             "the auto-number allocation must roll back with the command"
@@ -3148,12 +3253,13 @@ mod tests {
                 "10",
             ))
             .unwrap();
-        assert_eq!(first.sale_number, "1");
-        assert_eq!(second.sale_number, "2");
+        assert_eq!(first.sale_number, "JBH/26-27/00001");
+        assert_eq!(second.sale_number, "JBH/26-27/00002");
         let next: i64 = store
             .connection
             .query_row(
-                "SELECT next_value FROM sale_sequence_counters WHERE counter_name = 'sale_number'",
+                "SELECT next_value FROM sale_sequence_counters
+                 WHERE counter_name = 'sale_number:26-27'",
                 [],
                 |row| row.get(0),
             )
@@ -3189,7 +3295,8 @@ mod tests {
         let next: i64 = store
             .connection
             .query_row(
-                "SELECT next_value FROM sale_sequence_counters WHERE counter_name = 'sale_number'",
+                "SELECT next_value FROM sale_sequence_counters
+                 WHERE counter_name = 'sale_number:26-27'",
                 [],
                 |row| row.get(0),
             )
@@ -3229,7 +3336,189 @@ mod tests {
                 "10",
             ))
             .unwrap();
-        assert_eq!(after_rollback.sale_number, "3");
+        assert_eq!(after_rollback.sale_number, "JBH/26-27/00003");
+    }
+
+    #[test]
+    fn sale_next_number_preview_is_per_fiscal_year_and_does_not_consume() {
+        let store = LocalStore::in_memory().unwrap();
+
+        // Same fiscal year: stable preview, no counter row created.
+        assert_eq!(
+            store.next_sale_number_preview("15/05/2025").unwrap(),
+            "JBH/25-26/00001"
+        );
+        assert_eq!(
+            store.next_sale_number_preview("15/05/2025").unwrap(),
+            "JBH/25-26/00001"
+        );
+        // Independent counters per fiscal year.
+        assert_eq!(
+            store.next_sale_number_preview("01/04/2026").unwrap(),
+            "JBH/26-27/00001"
+        );
+        // 31 March belongs to the previous fiscal year.
+        assert_eq!(
+            store.next_sale_number_preview("31/03/2025").unwrap(),
+            "JBH/24-25/00001"
+        );
+        // A blank/unparseable date falls back to today's fiscal year instead of
+        // failing; the sequence is still a fresh 00001.
+        for blank in ["", "not-a-date"] {
+            let preview = store.next_sale_number_preview(blank).unwrap();
+            assert!(preview.starts_with("JBH/"), "{preview}");
+            assert!(preview.ends_with("/00001"), "{preview}");
+        }
+
+        assert_eq!(
+            scalar_i64(
+                &store,
+                "SELECT COUNT(*) FROM sale_sequence_counters
+                 WHERE counter_name LIKE 'sale_number:%'"
+            ),
+            0,
+            "preview must not create or advance a counter"
+        );
+
+        // The fiscal period helper exposes the internal quarter without ever
+        // placing it in the number.
+        assert_eq!(
+            store.sale_fiscal_period("15/05/2025"),
+            Some(FiscalPeriod {
+                start_year: 2025,
+                quarter: 1
+            })
+        );
+        assert_eq!(
+            store.sale_fiscal_period("15/08/2025"),
+            Some(FiscalPeriod {
+                start_year: 2025,
+                quarter: 2
+            })
+        );
+        assert_eq!(
+            store.sale_fiscal_period("15/11/2025"),
+            Some(FiscalPeriod {
+                start_year: 2025,
+                quarter: 3
+            })
+        );
+        assert_eq!(
+            store.sale_fiscal_period("15/01/2026"),
+            Some(FiscalPeriod {
+                start_year: 2025,
+                quarter: 4
+            })
+        );
+        assert_eq!(
+            store.sale_fiscal_period("31/03/2025"),
+            Some(FiscalPeriod {
+                start_year: 2024,
+                quarter: 4
+            })
+        );
+        assert_eq!(
+            store.sale_fiscal_period("01/04/2025"),
+            Some(FiscalPeriod {
+                start_year: 2025,
+                quarter: 1
+            })
+        );
+        assert_eq!(store.sale_fiscal_period("garbage"), None);
+        assert_eq!(store.sale_fiscal_period(""), None);
+    }
+
+    #[test]
+    fn sale_numbers_are_continuous_across_quarters_and_reset_per_fiscal_year() {
+        let mut store = LocalStore::in_memory().unwrap();
+        let item_id = insert_sale_item(&store, "Notebook", None);
+        seed_stock(&store, item_id, "20");
+
+        let complete_on = |store: &mut LocalStore, bill_date: &str, number: &str| -> String {
+            let mut request = sale_completion_request(Uuid::new_v4(), number, item_id, "1", "10");
+            request.capture.bill_date = bill_date.to_owned();
+            store.complete_sale_bill(request).unwrap().sale_number
+        };
+
+        // Q1, Q2 and Q4 of the same fiscal year share one sequence.
+        assert_eq!(complete_on(&mut store, "01/04/2025", ""), "JBH/25-26/00001");
+        assert_eq!(complete_on(&mut store, "15/08/2025", ""), "JBH/25-26/00002");
+        assert_eq!(complete_on(&mut store, "15/01/2026", ""), "JBH/25-26/00003");
+
+        // An operator-typed number is preserved verbatim and consumes nothing.
+        assert_eq!(
+            complete_on(&mut store, "01/04/2025", "CUSTOM/7"),
+            "CUSTOM/7"
+        );
+
+        // A new fiscal year starts at 00001 without reusing the old counter.
+        assert_eq!(complete_on(&mut store, "01/04/2026", ""), "JBH/26-27/00001");
+
+        // The older fiscal year's sequence continues independently.
+        assert_eq!(complete_on(&mut store, "31/03/2026", ""), "JBH/25-26/00004");
+
+        // Both counters now exist with independent next values.
+        assert_eq!(
+            scalar_i64(
+                &store,
+                "SELECT next_value FROM sale_sequence_counters
+                 WHERE counter_name = 'sale_number:25-26'"
+            ),
+            5
+        );
+        assert_eq!(
+            scalar_i64(
+                &store,
+                "SELECT next_value FROM sale_sequence_counters
+                 WHERE counter_name = 'sale_number:26-27'"
+            ),
+            2
+        );
+
+        // Quarter tags persisted from each completion's bill date; sorted by
+        // fiscal year descending then quarter ascending. Custom text does not
+        // change the bill date's tag.
+        let periods: Vec<(i32, u8)> = store
+            .history_sale_periods()
+            .unwrap()
+            .into_iter()
+            .map(|period| (period.fiscal_year_start, period.quarter))
+            .collect();
+        assert_eq!(periods, vec![(2026, 1), (2025, 1), (2025, 2), (2025, 4)]);
+    }
+
+    #[test]
+    fn sale_documents_record_fiscal_period_from_the_bill_date() {
+        let mut store = LocalStore::in_memory().unwrap();
+        let read = |store: &LocalStore, id: Uuid| -> (Option<i64>, Option<i64>) {
+            store
+                .connection
+                .query_row(
+                    "SELECT fiscal_year_start, fiscal_quarter
+                     FROM sale_documents WHERE id = ?1",
+                    [id.to_string()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap()
+        };
+        let save = |store: &mut LocalStore, date: &str| -> Uuid {
+            let document_id = Uuid::new_v4();
+            let mut capture = sale_fixture(document_id, "", "Fiscal");
+            capture.bill_date = date.to_owned();
+            store.save_sale_capture(sale_request(capture, 0)).unwrap();
+            document_id
+        };
+
+        let q1 = save(&mut store, "15/05/2025");
+        let q4 = save(&mut store, "15/02/2026");
+        let legacy_iso = save(&mut store, "2026-08-15");
+        let blank = save(&mut store, "");
+
+        assert_eq!(read(&store, q1), (Some(2025), Some(1)));
+        assert_eq!(read(&store, q4), (Some(2025), Some(4)));
+        // ISO legacy text parses to FY 2026-27 Q2.
+        assert_eq!(read(&store, legacy_iso), (Some(2026), Some(2)));
+        assert_eq!(read(&store, blank), (None, None));
     }
 
     #[test]

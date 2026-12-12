@@ -1,6 +1,6 @@
 # Jainam Book House — status, decisions and operating notes
 
-Updated: 2026-12-10 · app version `1.0.1`
+Updated: 2026-12-12 · app version `1.0.2`
 
 This file records the current plan and the answers already given by the owner so
 work does not drift. It contains no business data.

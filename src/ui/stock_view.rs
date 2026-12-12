@@ -18,33 +18,55 @@
 //! than guessed. Page activation and the manual Refresh button re-query stock
 //! so completed purchases and sales are reflected immediately.
 //!
+//! # Quantity columns and row open
+//!
+//! `Purchased`, `On hand`, and `Sold` are backend facts: the first two movement
+//! sums and the stored current quantity, never recomputed here. On hand is the
+//! same value the backend stores as `item_stock.quantity` (purchased minus
+//! sold, net of completed edits), so the three columns stay visibly distinct
+//! from the entered prices/valuations.
+//!
+//! Clicking a row asks the shell to open the document that posted the item's
+//! most recent stock movement. That rule is deterministic and lives in the read
+//! model (`StockRow::last_movement_kind` / `last_movement_document_id`); an item
+//! with no completed movement shows an explanation instead of guessing a
+//! document. The shell installs the callback with
+//! [`StockView::set_open_document_handler`].
+//!
 //! No key binding is registered here; only Tab / Shift-Tab re-use the shared
 //! focus actions. Ordinary typing and scanner input stay native text input.
 
 use std::cmp::Ordering;
+use std::rc::Rc;
 
 use gpui::{
-    Context, Div, Entity, FontWeight, Render, SharedString, Stateful, Window, div, prelude::*, px,
+    ClickEvent, Context, Div, Entity, FontWeight, Render, SharedString, Stateful, Window, div,
+    prelude::*, px,
 };
 use jainam_inventory::pricing;
 use jainam_inventory::purchase_document::parse_canonical;
-use jainam_inventory::storage::{LocalStore, StockRow};
+use jainam_inventory::storage::{HistoryDocumentKind, LocalStore, StockRow};
 use rust_decimal::Decimal;
+use uuid::Uuid;
 
 use super::bill_actions::{FocusNext, FocusPrev};
 use super::text_input::TextInput;
 use super::theme;
 
+type OpenDocumentHandler =
+    Rc<dyn Fn(HistoryDocumentKind, Uuid, &mut Window, &mut Context<StockView>)>;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StatusKind {
     Info,
+    Warning,
     Error,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SortKey {
     Name,
-    Quantity,
+    OnHand,
     NetValuation,
     InclValuation,
 }
@@ -53,7 +75,7 @@ impl SortKey {
     fn label(self) -> &'static str {
         match self {
             Self::Name => "Item",
-            Self::Quantity => "Qty",
+            Self::OnHand => "On hand",
             Self::NetValuation => "Net value",
             Self::InclValuation => "Incl. value",
         }
@@ -62,7 +84,7 @@ impl SortKey {
     fn key(self) -> &'static str {
         match self {
             Self::Name => "name",
-            Self::Quantity => "quantity",
+            Self::OnHand => "on-hand",
             Self::NetValuation => "net-valuation",
             Self::InclValuation => "incl-valuation",
         }
@@ -94,6 +116,9 @@ pub struct StockView {
     sort_ascending: bool,
     status_text: String,
     status_kind: StatusKind,
+    /// Shell-installed row-click callback. `None` leaves row clicks inert with
+    /// a visible explanation, mirroring the History page.
+    open_document: Option<OpenDocumentHandler>,
 }
 
 impl StockView {
@@ -109,6 +134,7 @@ impl StockView {
                 "Stock is a read-only view. Quantities change only when a purchase or sale bill is completed."
                     .to_string(),
             status_kind: StatusKind::Info,
+            open_document: None,
         }
     }
 
@@ -136,6 +162,12 @@ impl StockView {
 
     pub fn focus_initial(&self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.filter.read(cx).handle());
+    }
+
+    /// Install the shell's cross-page open callback. The shell calls this once;
+    /// a missing handler leaves row clicks inert with a visible explanation.
+    pub fn set_open_document_handler(&mut self, handler: OpenDocumentHandler) {
+        self.open_document = Some(handler);
     }
 
     fn set_status(&mut self, text: impl Into<String>, kind: StatusKind) {
@@ -209,6 +241,29 @@ impl StockView {
 
     fn on_focus_prev(&mut self, _: &FocusPrev, window: &mut Window, _: &mut Context<Self>) {
         window.focus_prev();
+    }
+
+    /// Open the document that posted the row's latest stock movement.
+    ///
+    /// The read model already resolved the deterministic choice, so this never
+    /// prefers a party or a draft: it opens exactly the completed document that
+    /// last changed the item's stock.
+    fn activate_row(
+        &mut self,
+        kind: HistoryDocumentKind,
+        document_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(handler) = self.open_document.clone() else {
+            self.set_status(
+                "This Stock page is not connected to the page tabs, so the underlying bill cannot be opened from here.",
+                StatusKind::Error,
+            );
+            cx.notify();
+            return;
+        };
+        handler(kind, document_id, window, cx);
     }
 
     /// Straightforward sum of the canonical decimal strings already present in
@@ -321,7 +376,7 @@ impl StockView {
                                     .flex()
                                     .gap_1()
                                     .child(self.sort_button(SortKey::Name, cx))
-                                    .child(self.sort_button(SortKey::Quantity, cx))
+                                    .child(self.sort_button(SortKey::OnHand, cx))
                                     .child(self.sort_button(SortKey::NetValuation, cx))
                                     .child(self.sort_button(SortKey::InclValuation, cx)),
                             ),
@@ -332,7 +387,7 @@ impl StockView {
                     .text_size(px(9.5))
                     .text_color(theme::ink_muted())
                     .child(
-                        "Valuation = current quantity × the latest completed purchase revision's unit rate. Net of GST uses unit-after-discount; including GST uses the same revision's GST-inclusive rate. Unpriced items show —, never zero.",
+                        "Purchased and Sold are the net quantities posted by completed purchase and sale revisions. On hand is the stored current quantity (purchased − sold). Valuation = on-hand quantity × the latest completed purchase revision's unit rate. Net of GST uses unit-after-discount; including GST uses the same revision's GST-inclusive rate. Unpriced items show —, never zero.",
                     ),
             )
     }
@@ -430,14 +485,16 @@ impl StockView {
                     .child("Item"),
             )
             .child(header_cell("Barcode", BARCODE_WIDTH))
-            .child(header_cell("Qty", QUANTITY_WIDTH))
+            .child(header_cell("Purchased", PURCHASED_WIDTH))
+            .child(header_cell("On hand", ON_HAND_WIDTH))
+            .child(header_cell("Sold", SOLD_WIDTH))
             .child(header_cell("Last movement", MOVEMENT_WIDTH))
             .child(header_cell("Valuation net of GST", VALUATION_WIDTH))
             .child(header_cell("Valuation including GST", VALUATION_WIDTH))
             .child(header_cell("Valued at", VALUED_AT_WIDTH))
     }
 
-    fn render_rows(&self) -> Stateful<Div> {
+    fn render_rows(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let mut body = div().flex().flex_col();
         if self.visible.is_empty() {
             body = body.child(
@@ -456,7 +513,7 @@ impl StockView {
             body = body.children(
                 self.visible
                     .iter()
-                    .map(|index| self.render_row(&self.rows[*index])),
+                    .map(|index| self.render_row(&self.rows[*index], cx)),
             );
         }
         div()
@@ -467,14 +524,33 @@ impl StockView {
             .child(body)
     }
 
-    fn render_row(&self, row: &StockRow) -> Div {
+    fn render_row(&self, row: &StockRow, cx: &mut Context<Self>) -> Stateful<Div> {
+        let item_id = row.item_id;
+        let target = open_target(row);
         div()
+            .id(SharedString::from(format!("stock-row-{item_id}")))
             .flex()
             .items_center()
             .h(px(30.))
             .px_4()
             .border_b_1()
             .border_color(theme::border())
+            .cursor_pointer()
+            .hover(|this| this.bg(theme::panel_alt()))
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                match target {
+                    Some((kind, document_id)) => {
+                        this.activate_row(kind, document_id, window, cx);
+                    }
+                    None => {
+                        this.set_status(
+                            "This item has no completed purchase or sale movement yet, so there is no underlying bill to open.",
+                            StatusKind::Warning,
+                        );
+                        cx.notify();
+                    }
+                }
+            }))
             .child(
                 div()
                     .flex_1()
@@ -494,7 +570,9 @@ impl StockView {
                     .unwrap_or_else(|| "—".to_string()),
                 BARCODE_WIDTH,
             ))
-            .child(body_cell(row.quantity.clone(), QUANTITY_WIDTH))
+            .child(body_cell(row.purchased_qty.clone(), PURCHASED_WIDTH))
+            .child(body_cell(row.on_hand_qty.clone(), ON_HAND_WIDTH))
+            .child(body_cell(row.sold_qty.clone(), SOLD_WIDTH))
             .child(body_cell(
                 row.last_movement_at_ms
                     .map(movement_timestamp)
@@ -515,6 +593,7 @@ impl StockView {
     fn render_status(&self) -> Div {
         let color = match self.status_kind {
             StatusKind::Info => theme::ink_soft(),
+            StatusKind::Warning => theme::warning(),
             StatusKind::Error => theme::danger(),
         };
         div()
@@ -545,7 +624,7 @@ impl Render for StockView {
             .child(self.render_filters(cx))
             .child(self.render_summary())
             .child(self.render_table_header())
-            .child(self.render_rows())
+            .child(self.render_rows(cx))
             .child(self.render_status())
     }
 }
@@ -555,7 +634,9 @@ impl Render for StockView {
 // ---------------------------------------------------------------------------
 
 const BARCODE_WIDTH: f32 = 120.;
-const QUANTITY_WIDTH: f32 = 56.;
+const PURCHASED_WIDTH: f32 = 70.;
+const ON_HAND_WIDTH: f32 = 70.;
+const SOLD_WIDTH: f32 = 60.;
 const MOVEMENT_WIDTH: f32 = 132.;
 const VALUATION_WIDTH: f32 = 112.;
 const VALUED_AT_WIDTH: f32 = 180.;
@@ -688,6 +769,13 @@ fn valued_at_label(row: &StockRow) -> String {
     }
 }
 
+/// The deterministic row-open target supplied by the backend: the document
+/// that posted the item's latest stock movement. Both halves come from the same
+/// read-model field pair, so a half-open target is impossible.
+fn open_target(row: &StockRow) -> Option<(HistoryDocumentKind, Uuid)> {
+    row.last_movement_kind.zip(row.last_movement_document_id)
+}
+
 fn stock_matches(row: &StockRow, needle_lower: &str) -> bool {
     if needle_lower.is_empty() {
         return true;
@@ -721,9 +809,9 @@ fn compare_stock_rows(
                 .cmp(&right.item_name.to_lowercase());
             if ascending { order } else { order.reverse() }
         }
-        SortKey::Quantity => compare_optional(
-            parse_optional(&left.quantity),
-            parse_optional(&right.quantity),
+        SortKey::OnHand => compare_optional(
+            parse_optional(&left.on_hand_qty),
+            parse_optional(&right.on_hand_qty),
             ascending,
         ),
         SortKey::NetValuation => compare_optional(
@@ -797,8 +885,12 @@ mod tests {
             item_id: Uuid::new_v4(),
             item_name: name.to_string(),
             barcode: None,
-            quantity: quantity.to_string(),
+            on_hand_qty: quantity.to_string(),
+            purchased_qty: quantity.to_string(),
+            sold_qty: "0".to_string(),
             last_movement_at_ms: None,
+            last_movement_kind: None,
+            last_movement_document_id: None,
             valuation_net: net.map(str::to_string),
             valuation_incl: net.map(str::to_string),
             valued_by_document_id: None,
@@ -837,6 +929,39 @@ mod tests {
         assert_eq!(
             compare_stock_rows(&priced, &unpriced, SortKey::NetValuation, false),
             Ordering::Less
+        );
+    }
+
+    #[test]
+    fn row_open_target_uses_the_backends_last_movement_document() {
+        let mut item = row("Linked", "2", None);
+        assert_eq!(open_target(&item), None);
+
+        let sale = Uuid::new_v4();
+        item.last_movement_kind = Some(HistoryDocumentKind::Sale);
+        item.last_movement_document_id = Some(sale);
+        assert_eq!(open_target(&item), Some((HistoryDocumentKind::Sale, sale)));
+
+        let purchase = Uuid::new_v4();
+        item.last_movement_kind = Some(HistoryDocumentKind::Purchase);
+        item.last_movement_document_id = Some(purchase);
+        assert_eq!(
+            open_target(&item),
+            Some((HistoryDocumentKind::Purchase, purchase))
+        );
+    }
+
+    #[test]
+    fn on_hand_sort_uses_the_stored_current_quantity() {
+        let lower = row("a", "2", None);
+        let higher = row("b", "5", None);
+        assert_eq!(
+            compare_stock_rows(&lower, &higher, SortKey::OnHand, true),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_stock_rows(&lower, &higher, SortKey::OnHand, false),
+            Ordering::Greater
         );
     }
 }

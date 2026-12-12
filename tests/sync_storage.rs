@@ -249,7 +249,7 @@ fn v4_migrates_to_v5_preserving_parties_documents_stock_and_reopens() {
     }
 
     let store = database.open();
-    assert_eq!(store.schema_version().unwrap(), 6);
+    assert_eq!(store.schema_version().unwrap(), 7);
     let raw = database.raw();
     assert_eq!(
         scalar_i64(
@@ -282,7 +282,7 @@ fn v4_migrates_to_v5_preserving_parties_documents_stock_and_reopens() {
     drop(store);
 
     let store = database.open();
-    assert_eq!(store.schema_version().unwrap(), 6);
+    assert_eq!(store.schema_version().unwrap(), 7);
     assert_eq!(
         store.search_purchase_parties("Kept Supplier", 10).unwrap()[0].party_id,
         party_id
@@ -834,7 +834,7 @@ fn applied_sale_completion_matches_facts_and_replay_is_noop() {
         (&receipt.total, &receipt.paid),
         (&"100".into(), &"100".into())
     );
-    assert_eq!(receipt.sale_number, "1", "blank numbers auto-allocate");
+    assert_eq!(receipt.sale_number, "JBH/26-27/00001", "blank numbers auto-allocate");
 
     // Advance the target's own auto-number counter first: a locally allocated
     // number would be "2", so applying the origin's "1" proves the queued
@@ -850,7 +850,7 @@ fn applied_sale_completion_matches_facts_and_replay_is_noop() {
             device,
         ))
         .unwrap();
-    assert_eq!(local_receipt.sale_number, "1");
+    assert_eq!(local_receipt.sale_number, "JBH/26-27/00001");
     assert!(
         target
             .load_sale_completion_state(local_document)
@@ -863,7 +863,7 @@ fn applied_sale_completion_matches_facts_and_replay_is_noop() {
     let payload: serde_json::Value = serde_json::from_str(&pending.payload_json).unwrap();
     assert_eq!(
         payload["capture"]["sale_number"],
-        serde_json::Value::String("1".into())
+        serde_json::Value::String("JBH/26-27/00001".into())
     );
     let complete_op = op_from_pending(&pending);
     target
@@ -872,7 +872,7 @@ fn applied_sale_completion_matches_facts_and_replay_is_noop() {
 
     // The origin's allocated number wins over the target's counter.
     let applied = target.load_sale_document(document_id).unwrap().unwrap();
-    assert_eq!(applied.document.capture.sale_number, "1");
+    assert_eq!(applied.document.capture.sale_number, "JBH/26-27/00001");
     assert_eq!(applied.document.revision, 1);
     assert!(matches!(
         applied.party_display,
@@ -1000,7 +1000,7 @@ fn applied_sale_completed_edit_reverses_only_the_remote_delta_and_replay_is_noop
             device,
         ))
         .unwrap();
-    assert_eq!(first.sale_number, "1");
+    assert_eq!(first.sale_number, "JBH/26-27/00001");
     assert_eq!(source.item_stock_quantity(item_id).unwrap(), "-2");
 
     // Draft edit after completion: qty 5 (a plain document-edit operation).
@@ -1142,7 +1142,7 @@ fn duplicate_sale_number_apply_is_recorded_as_a_conflict_and_keeps_both_sales() 
     );
     source_request.allow_duplicate_sale_number = false;
     let source_receipt = source.complete_sale_bill(source_request).unwrap();
-    assert_eq!(source_receipt.sale_number, "1");
+    assert_eq!(source_receipt.sale_number, "JBH/26-27/00001");
 
     let target_item = Uuid::new_v4();
     import_item(&mut target, target_item, "BC-B");
@@ -1155,7 +1155,7 @@ fn duplicate_sale_number_apply_is_recorded_as_a_conflict_and_keeps_both_sales() 
     );
     target_request.allow_duplicate_sale_number = false;
     let target_receipt = target.complete_sale_bill(target_request).unwrap();
-    assert_eq!(target_receipt.sale_number, "1");
+    assert_eq!(target_receipt.sale_number, "JBH/26-27/00001");
 
     // Applying the origin's sale on the replica hits the advisory duplicate
     // gate: a typed error, never a crash and never a silent skip.
@@ -1196,7 +1196,7 @@ fn duplicate_sale_number_apply_is_recorded_as_a_conflict_and_keeps_both_sales() 
     );
     assert_eq!(target.item_stock_quantity(target_item).unwrap(), "-2");
     let kept = target.load_sale_document(target_document).unwrap().unwrap();
-    assert_eq!(kept.document.capture.sale_number, "1");
+    assert_eq!(kept.document.capture.sale_number, "JBH/26-27/00001");
     assert_eq!(kept.document.revision, 1);
 
     // Record the failure exactly as sync_client's pull loop does for a failed
@@ -1364,7 +1364,7 @@ fn pending_queue_unions_purchase_and_sale_operations_in_sequence_order() {
     completion.expected_revision = 1;
     completion.expected_completed_revision = 0;
     let receipt = store.complete_sale_bill(completion).unwrap();
-    assert_eq!(receipt.sale_number, "1");
+    assert_eq!(receipt.sale_number, "JBH/26-27/00001");
     let pending = store.pending_sync_operations(200).unwrap();
     let kinds: Vec<&str> = pending.iter().map(|row| row.kind.as_str()).collect();
     // Every command keeps its own pending row (mirroring purchases): the

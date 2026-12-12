@@ -15,13 +15,13 @@
 
 use gpui::{
     App, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight, MouseDownEvent, MouseButton,
-    MouseMoveEvent, Render, Rgba, ScrollHandle, ScrollWheelEvent, SharedString, Window, div,
-    prelude::*, px,
+    Render, Rgba, ScrollHandle, ScrollWheelEvent, SharedString, Window, div, prelude::*, px,
 };
 use jainam_inventory::pricing::{
     self, BillAdjustmentInput, BillAmounts, DiscountKind, GstInput, LineAmounts, LineInput,
     PriceError,
 };
+use jainam_inventory::party_save::{PartyIdentity, PartySavePlan, party_save_plan};
 use jainam_inventory::purchase_completion::{CompletePurchaseBill, PurchasePaymentInput};
 use jainam_inventory::purchase_document::{
     CalculationSnapshot, IdentityResolution, LoadedPurchaseDocument, PartyDisplay,
@@ -328,6 +328,8 @@ enum ButtonStyle {
     Primary,
     Secondary,
     Active,
+    /// Fully green confirmation state for a manual save that just succeeded.
+    Success,
     Disabled,
 }
 
@@ -725,7 +727,7 @@ fn validate_payment_set(
     }
     let Some(payable) = payable else {
         return PaymentSetValidation::Invalid {
-            message: "Add at least one priced item before entering payments.".to_string(),
+            message: "Payments need a valid bill total, but the bill is not valid yet. Fix the item or bill errors first.".to_string(),
         };
     };
     let mut total = rust_decimal::Decimal::ZERO;
@@ -760,6 +762,28 @@ fn validate_payment_set(
         };
     }
     PaymentSetValidation::Valid { total }
+}
+
+/// The real reason completion cannot proceed, checked before the payment set.
+///
+/// [`current_payable`] collapses both "no lines" and "the bill preview is
+/// invalid" into `None`. Validating payments first therefore reported the
+/// generic "add a priced item" message whenever any payment row existed, hiding
+/// an unrelated bill error (for example a bill discount larger than the items
+/// total). Returning the bill error first keeps the message actionable.
+fn bill_completion_blocker(has_lines: bool, preview: &BillPreview) -> Option<String> {
+    if !has_lines {
+        return Some(
+            "Add at least one item line before completing this bill. No stock or ledger was posted."
+                .to_string(),
+        );
+    }
+    match preview {
+        BillPreview::Ready(_) => None,
+        BillPreview::Invalid(reason) => Some(format!(
+            "Fix the bill before completing: {reason}. Payments were kept; no stock or ledger was posted."
+        )),
+    }
 }
 
 fn new_payment_row(
@@ -840,6 +864,14 @@ pub struct PurchaseEntryView {
     supplier: SupplierForm,
     supplier_party_id: Option<Uuid>,
     supplier_linked_name: Option<String>,
+    /// Exact identity this form last saved or linked manually. While it equals
+    /// the current fields the save button stays green and repeated clicks are
+    /// idempotent. Editing an identity field clears it.
+    supplier_saved: Option<PartyIdentity>,
+    /// The bill-date text this form auto-filled from the live clock, if the user
+    /// has not edited it. `refresh_today_defaults` rolls the field forward only
+    /// while the current text still equals this value.
+    auto_bill_date: Option<String>,
     line_form: LineForm,
     lines: Vec<DraftLine>,
     next_seq: u64,
@@ -926,6 +958,9 @@ pub struct PurchaseEntryView {
     /// An existing catalog party whose name and contact details exactly match
     /// the typed supplier. Saving proceeds only after explicit confirmation.
     pending_duplicate_supplier: Option<String>,
+    /// Retained for the explicit duplicate-confirmation path. Exact catalog
+    /// matches now link instead of prompting, so this is currently write-only.
+    #[allow(dead_code)]
     supplier_duplicate_confirmed: bool,
     pending_reopen: Option<PurchaseSearchResult>,
     pending_new_bill: bool,
@@ -1061,12 +1096,12 @@ impl PurchaseEntryView {
         // The invoice date defaults to the local database's today so a new bill
         // rarely needs the field retyped; reopening a saved draft overwrites it
         // from the stored value.
-        if let Some(today) = local_store
+        let initial_today = local_store
             .as_ref()
-            .and_then(|store| store.today_local_date().ok())
-        {
+            .and_then(|store| store.today_local_date().ok());
+        if let Some(today) = &initial_today {
             supplier.bill_date.update(cx, |input, cx| {
-                input.set_content(today, cx);
+                input.set_content(today.clone(), cx);
             });
         }
 
@@ -1108,6 +1143,8 @@ impl PurchaseEntryView {
             supplier,
             supplier_party_id: None,
             supplier_linked_name: None,
+            supplier_saved: None,
+            auto_bill_date: initial_today,
             line_form,
             lines: Vec::new(),
             next_seq: 1,
@@ -1335,12 +1372,55 @@ impl PurchaseEntryView {
     ///
     /// Used by the application shell when the Purchase entry page tab (top strip
     /// or app sidebar) is activated and on startup, so a plain start shows the
-    /// entry form rather than the Sync/Server panels. The purchase page's own
-    /// sidebar still switches to Sync/Server exactly as before.
+    /// entry form rather than the Sync/Server panels. The shell also uses it when
+    /// the already-active Purchase entry tab is clicked again.
     pub fn show_entry_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.nav_page = NavPage::Purchases;
         self.focus_initial(window, cx);
         cx.notify();
+    }
+
+    /// Show the Sync page (never toggle it closed) and focus its server field.
+    ///
+    /// Mirrors the show branch of `toggle_sync` so the shell-owned sidebar can
+    /// reach the same page as the old in-page rail. Clicking Sync while already
+    /// on the Sync page is a no-op that only keeps focus where it is.
+    pub fn show_sync_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.nav_page == NavPage::Sync {
+            return;
+        }
+        // Cached counts/token state can change from CLI or another process.
+        let _ = self.refresh_sync_cached();
+        self.nav_page = NavPage::Sync;
+        cx.notify();
+        self.sync_panel.focus_server(window, cx);
+    }
+
+    /// Show the Server page (never toggle it closed) and focus its bind field.
+    /// Clicking Server while already on the Server page is a no-op.
+    pub fn show_server_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.nav_page == NavPage::Server {
+            return;
+        }
+        self.nav_page = NavPage::Server;
+        self.server_panel.focus_bind_ip(window, cx);
+        cx.notify();
+    }
+
+    /// Whether the Sync page is the visible purchase page.
+    pub fn on_sync_page(&self) -> bool {
+        self.nav_page == NavPage::Sync
+    }
+
+    /// Whether the Server page is the visible purchase page.
+    pub fn on_server_page(&self) -> bool {
+        self.nav_page == NavPage::Server
+    }
+
+    /// Whether the embedded sync server is running on this device. Shown as the
+    /// Server row's subtitle in the shell sidebar.
+    pub fn server_is_running(&self) -> bool {
+        self.server_panel.is_running()
     }
 
     fn install_observers(&mut self, cx: &mut Context<Self>) {
@@ -1374,6 +1454,15 @@ impl PurchaseEntryView {
             .detach();
         }
 
+        // Any bill-date value that differs from the auto-filled text marks the
+        // date as user/stored, so midnight rollover must not move it.
+        let bill_date = self.supplier.bill_date.clone();
+        cx.observe(&bill_date, |this, _, cx| {
+            this.note_bill_date_changed(cx);
+            cx.notify();
+        })
+        .detach();
+
         // Supplier name drives the party autocomplete and clears a stale link
         // the moment the text no longer matches the chosen party.
         let supplier_name = self.supplier.supplier_name.clone();
@@ -1383,6 +1472,23 @@ impl PurchaseEntryView {
             cx.notify();
         })
         .detach();
+
+        // Every identity-bearing supplier field invalidates the green "saved"
+        // state when it changes away from the saved snapshot. A second observer
+        // is used (the generic autosave loop above cannot tell which field
+        // fired) and unrelated edits never reach this path.
+        for entity in [
+            self.supplier.supplier_name.clone(),
+            self.supplier.contact.clone(),
+            self.supplier.gstin.clone(),
+            self.supplier.email.clone(),
+            self.supplier.address.clone(),
+        ] {
+            cx.observe(&entity, |this, _, cx| {
+                this.clear_supplier_saved_if_changed(cx);
+            })
+            .detach();
+        }
 
         // The invoice number drives a saved-bill dropdown; picking one prefills
         // the invoice number and the supplier identity from that bill.
@@ -1595,7 +1701,10 @@ impl PurchaseEntryView {
             match draft_line_amounts(line) {
                 Ok(amounts) => line_amounts.push(amounts),
                 Err(error) => {
-                    return BillPreview::Invalid(format!("Line #{} — {error}", line.seq));
+                    let display_number = self
+                        .display_line_number(line.seq)
+                        .unwrap_or(line.seq as usize);
+                    return BillPreview::Invalid(format!("Line #{display_number} — {error}"));
                 }
             }
         }
@@ -2091,6 +2200,7 @@ impl PurchaseEntryView {
             ),
         };
         self.supplier_party_id = capture.supplier.party_id;
+        self.supplier_saved = None;
         self.supplier_linked_name = capture
             .supplier
             .party_id
@@ -2124,6 +2234,7 @@ impl PurchaseEntryView {
             if query != linked {
                 self.supplier_linked_name = None;
                 self.supplier_party_id = None;
+                self.supplier_saved = None;
             }
         }
         if query.is_empty() || self.supplier_linked_name.is_some() {
@@ -2334,10 +2445,38 @@ impl PurchaseEntryView {
         None
     }
 
+    /// The current identity-bearing supplier fields, trimmed. Used to decide
+    /// whether a repeat save is a no-op and whether the green saved state is
+    /// still valid.
+    fn supplier_identity(&self, cx: &App) -> PartyIdentity {
+        let name = self.supplier.supplier_name.read(cx).content().to_string();
+        let phone = self.supplier.contact.read(cx).content().to_string();
+        let gstin = self.supplier.gstin.read(cx).content().to_string();
+        let email = self.supplier.email.read(cx).content().to_string();
+        let address = self.supplier.address.read(cx).content().to_string();
+        PartyIdentity::from_parts(&name, &phone, &gstin, &email, &address)
+    }
+
+    /// Drop the green "saved" state the moment any identity-bearing field
+    /// differs from the saved snapshot. Unrelated edits (bill date, invoice
+    /// number, line items) never reach this path.
+    fn clear_supplier_saved_if_changed(&mut self, cx: &mut Context<Self>) {
+        let Some(saved) = self.supplier_saved.clone() else {
+            return;
+        };
+        if self.supplier_identity(cx) != saved {
+            self.supplier_saved = None;
+            cx.notify();
+        }
+    }
+
     fn select_party(&mut self, index: usize, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(party) = self.party_matches.get(index).cloned() else {
             return;
         };
+        // Selecting/deselecting a linked party is an explicit identity change;
+        // the green saved state belongs to the previous form identity.
+        self.supplier_saved = None;
         self.supplier_party_id = Some(party.party_id);
         self.supplier_linked_name = Some(party.name.clone());
         self.supplier
@@ -2400,9 +2539,10 @@ impl PurchaseEntryView {
         let gstin = optional_catalog_text(&gstin_text);
         let email = optional_catalog_text(&email_text);
 
-        // Advisory only: count existing same-name parties before creating. A
-        // failed pre-check blocks creation rather than silently skipping the
-        // duplicate-name warning.
+        // An exact catalog match (same name AND whole contact set) is linked
+        // rather than duplicated, and an unchanged repeat click on the green
+        // button is a no-op. Same-name parties with different contact details
+        // remain separate records and are still created.
         let existing = {
             let store = self
                 .local_store
@@ -2410,11 +2550,8 @@ impl PurchaseEntryView {
                 .expect("local store checked above");
             store.search_purchase_parties(&name, 20)
         };
-        let same_name_count = match &existing {
-            Ok(matches) => matches
-                .iter()
-                .filter(|matched| same_supplier_name(&matched.name, &name))
-                .count(),
+        let matches = match existing {
+            Ok(matches) => matches,
             Err(error) => {
                 self.status = format!(
                     "Could not check existing supplier names: {error}. No supplier was created; entered values were kept."
@@ -2425,29 +2562,63 @@ impl PurchaseEntryView {
                 return;
             }
         };
-
-        // A party whose name AND whole contact set already match gets an
-        // explicit re-confirmation before a second row is created.
-        if !self.supplier_duplicate_confirmed {
-            let exact_duplicate = match &existing {
-                Ok(matches) => matches.iter().find(|matched| {
-                    same_supplier_name(&matched.name, &name)
-                        && same_supplier_details(matched, phone.as_deref(), gstin.as_deref(), email.as_deref(), address.as_deref())
-                }),
-                Err(_) => None,
-            };
-            if let Some(matched) = exact_duplicate {
-                self.pending_duplicate_supplier = Some(matched.name.clone());
-                self.status = format!(
-                    "Supplier \"{matched_name}\" already exists with the same contact details (id {id}). Save a duplicate anyway?",
-                    matched_name = matched.name,
-                    id = &matched.party_id.to_string()[..8]
-                );
-                self.status_kind = StatusKind::Warning;
+        let same_name_count = matches
+            .iter()
+            .filter(|matched| same_supplier_name(&matched.name, &name))
+            .count();
+        let current_identity = PartyIdentity::from_parts(
+            &name,
+            phone.as_deref().unwrap_or(""),
+            gstin.as_deref().unwrap_or(""),
+            email.as_deref().unwrap_or(""),
+            address.as_deref().unwrap_or(""),
+        );
+        match party_save_plan(
+            self.supplier_saved.as_ref(),
+            &current_identity,
+            &matches,
+        ) {
+            PartySavePlan::AlreadySaved => {
+                self.supplier_duplicate_confirmed = false;
+                self.pending_duplicate_supplier = None;
                 self.form_error = None;
+                self.status = format!(
+                    "Supplier \"{name}\" is already saved to the catalog and linked to this bill. No duplicate was created."
+                );
+                self.status_kind = StatusKind::Info;
+                self.show_toast(
+                    format!("Supplier \"{name}\" is already saved · no duplicate created."),
+                    StatusKind::Info,
+                    cx,
+                );
+                self.autosave(cx);
                 cx.notify();
                 return;
             }
+            PartySavePlan::LinkExisting { party_id } => {
+                // Reuse the existing party instead of inserting a second row.
+                self.supplier_party_id = Some(party_id);
+                self.supplier_linked_name = Some(name.clone());
+                self.supplier_saved = Some(current_identity.clone());
+                self.supplier_duplicate_confirmed = false;
+                self.pending_duplicate_supplier = None;
+                self.form_error = None;
+                self.status = format!(
+                    "Supplier \"{name}\" already exists in the catalog (id {}); linked it to this bill instead of creating a duplicate.",
+                    &party_id.to_string()[..8]
+                );
+                self.status_kind = StatusKind::Info;
+                self.show_toast(
+                    format!("Supplier \"{name}\" already existed · linked to this bill."),
+                    StatusKind::Info,
+                    cx,
+                );
+                self.refresh_party_matches(cx);
+                self.autosave(cx);
+                cx.notify();
+                return;
+            }
+            PartySavePlan::Create => {}
         }
 
         let actor = AuditActor {
@@ -2484,6 +2655,7 @@ impl PurchaseEntryView {
         // created identity so final completion cannot create it a second time.
         self.supplier_party_id = Some(created_id);
         self.supplier_linked_name = Some(name.clone());
+        self.supplier_saved = Some(current_identity);
         self.supplier_duplicate_confirmed = false;
 
         // Confirm searchability against the same read API the autocomplete uses.
@@ -2886,6 +3058,8 @@ impl PurchaseEntryView {
         // text. A stored date (including a legacy ISO string) displays as-is.
         let stored_bill_date = str_at(&supplier, "bill_date");
         if !stored_bill_date.trim().is_empty() {
+            // A restored draft keeps its stored date; never let midnight roll it.
+            self.auto_bill_date = None;
             set_text(
                 &self.supplier.bill_date,
                 date::display_for_raw(&stored_bill_date),
@@ -3483,6 +3657,90 @@ impl PurchaseEntryView {
             .unwrap_or_default()
     }
 
+    /// A user edit (or a stored document date) that no longer matches the
+    /// auto-filled value clears the rollover marker so midnight never overwrites
+    /// a deliberate date.
+    fn note_bill_date_changed(&mut self, cx: &Context<Self>) {
+        let current = self
+            .supplier
+            .bill_date
+            .read(cx)
+            .content()
+            .trim()
+            .to_string();
+        if self.auto_bill_date.as_deref() != Some(current.as_str()) {
+            self.auto_bill_date = None;
+        }
+    }
+
+    /// Roll the auto-filled bill date and the untouched saved-bill search range
+    /// forward to the live business day. Loaded/restored bills keep their stored
+    /// date because their marker is cleared on load. Called by the shell
+    /// whenever the Purchase page is activated, and safe to call at any time.
+    pub fn refresh_today_defaults(&mut self, cx: &mut Context<Self>) {
+        let today = self
+            .local_store
+            .as_ref()
+            .and_then(|store| store.today_local_date().ok());
+        self.roll_auto_bill_date(today.as_deref(), cx);
+        self.roll_auto_search_range(today.as_deref(), cx);
+        cx.notify();
+    }
+
+    fn roll_auto_bill_date(&mut self, today: Option<&str>, cx: &mut Context<Self>) {
+        let Some(auto) = self.auto_bill_date.clone() else {
+            return;
+        };
+        let current = self
+            .supplier
+            .bill_date
+            .read(cx)
+            .content()
+            .trim()
+            .to_string();
+        if current != auto {
+            self.auto_bill_date = None;
+            return;
+        }
+        let Some(today) = today else {
+            return;
+        };
+        if today != auto {
+            self.auto_bill_date = Some(today.to_string());
+            self.supplier
+                .bill_date
+                .update(cx, |input, cx| input.set_content(today.to_string(), cx));
+        }
+    }
+
+    /// Saved-bill search defaults to today at install. If the user has not
+    /// touched that range (both bounds still equal the cached `search_today`),
+    /// move it to the current day so an overnight session does not keep showing
+    /// yesterday. A user-set range is never changed.
+    fn roll_auto_search_range(&mut self, today: Option<&str>, cx: &mut Context<Self>) {
+        let Some(today) = today else {
+            return;
+        };
+        if self.search_today.is_empty() || self.search_today == today {
+            return;
+        }
+        let range_is_auto = self.search_range_from.as_deref() == Some(self.search_today.as_str())
+            && self.search_range_to.as_deref() == Some(self.search_today.as_str());
+        let fields_are_auto = self.search_from.read(cx).content().trim() == self.search_today
+            && self.search_to.read(cx).content().trim() == self.search_today;
+        if !range_is_auto || !fields_are_auto {
+            return;
+        }
+        self.search_today = today.to_string();
+        self.search_range_from = Some(today.to_string());
+        self.search_range_to = Some(today.to_string());
+        self.search_from
+            .update(cx, |input, cx| input.set_content(today.to_string(), cx));
+        self.search_to
+            .update(cx, |input, cx| input.set_content(today.to_string(), cx));
+        self.refresh_search(cx);
+    }
+
     fn normalize_bill_date(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         let raw = self.supplier.bill_date.read(cx).content().to_string();
         match date::normalize(&raw) {
@@ -3637,7 +3895,21 @@ impl PurchaseEntryView {
         }
     }
 
+    /// Positional number shown in the line table (top row = 1).
+    ///
+    /// `seq` is the stable persistence identity used by drafts and sync, so it
+    /// keeps climbing as rows are added and removed. The operator should instead
+    /// see a compact 1..n list that matches the rows currently on screen.
+    fn display_line_number(&self, seq: u64) -> Option<usize> {
+        self.lines
+            .iter()
+            .rev()
+            .position(|line| line.seq == seq)
+            .map(|index| index + 1)
+    }
+
     fn remove_line(&mut self, seq: u64, cx: &mut Context<Self>) {
+        let display_number = self.display_line_number(seq).unwrap_or(seq as usize);
         if self.edit_seq == Some(seq) {
             self.edit_seq = None;
             self.editor_backup = None;
@@ -3645,8 +3917,9 @@ impl PurchaseEntryView {
         }
         self.lines.retain(|line| line.seq != seq);
         self.autosave(cx);
-        self.status =
-            format!("Removed line #{seq} from the session draft. No stock or ledger was posted.");
+        self.status = format!(
+            "Removed line #{display_number} from the session draft. No stock or ledger was posted."
+        );
         self.status_kind = StatusKind::Info;
         cx.notify();
     }
@@ -3731,8 +4004,9 @@ impl PurchaseEntryView {
         }
 
         self.form_error = None;
+        let display_number = self.display_line_number(seq).unwrap_or(seq as usize);
         self.status = format!(
-            "Editing line #{seq}. Use Update row to replace it, or Cancel edit to keep the original."
+            "Editing line #{display_number}. Use Update row to replace it, or Cancel edit to keep the original."
         );
         self.status_kind = StatusKind::Info;
         self.focus_edit_field(field, window, cx);
@@ -3806,7 +4080,8 @@ impl PurchaseEntryView {
             Err(error) => {
                 let (field, message) = (error.field, error.message);
                 self.form_error = Some(message.clone());
-                self.status = format!("Cannot update line #{seq}: {message}");
+                let display_number = self.display_line_number(seq).unwrap_or(seq as usize);
+                self.status = format!("Cannot update line #{display_number}: {message}");
                 self.status_kind = StatusKind::Error;
                 self.focus_field(field, window, cx);
                 cx.notify();
@@ -3900,8 +4175,9 @@ impl PurchaseEntryView {
             self.editor_backup = None;
             self.reset_editor_inputs(cx);
             self.form_error = None;
+            let display_number = self.display_line_number(seq).unwrap_or(seq as usize);
             self.status = format!(
-                "Updated line #{seq}: {} incl. GST, saved in one draft write.{warnings}{relinked_note} No stock or ledger was posted.",
+                "Updated line #{display_number}: {} incl. GST, saved in one draft write.{warnings}{relinked_note} No stock or ledger was posted.",
                 pricing::currency(amounts.total)
             );
             self.status_kind = if warnings.is_empty() {
@@ -3918,9 +4194,11 @@ impl PurchaseEntryView {
                 .autosave_error
                 .clone()
                 .unwrap_or_else(|| "local draft store unavailable".to_string());
-            self.form_error = Some(format!("Line #{seq} was not updated: {detail}"));
+            let display_number = self.display_line_number(seq).unwrap_or(seq as usize);
+            self.form_error =
+                Some(format!("Line #{display_number} was not updated: {detail}"));
             self.status = format!(
-                "Line #{seq} was not updated: the local save failed ({detail}). The original line and your edits are both retained; nothing was posted."
+                "Line #{display_number} was not updated: the local save failed ({detail}). The original line and your edits are both retained; nothing was posted."
             );
             self.status_kind = StatusKind::Warning;
         }
@@ -4296,8 +4574,9 @@ impl PurchaseEntryView {
             self.reset_editor_inputs(cx);
             self.pending_item_create = None;
             self.item_matches.clear();
+            let display_number = self.display_line_number(seq).unwrap_or(seq as usize);
             self.status = format!(
-                "Added line #{seq}: {} incl. GST, saved locally in one draft write.{created_note}{linked_note}{barcode_note}{warnings} No stock or ledger was posted.",
+                "Added line #{display_number}: {} incl. GST, saved locally in one draft write.{created_note}{linked_note}{barcode_note}{warnings} No stock or ledger was posted.",
                 pricing::currency(amounts.total)
             );
             self.status_kind = if warnings.is_empty() {
@@ -4318,9 +4597,9 @@ impl PurchaseEntryView {
                 .autosave_error
                 .clone()
                 .unwrap_or_else(|| "local draft store unavailable".to_string());
-            self.form_error = Some(format!("Line #{seq} was not added: {detail}"));
+            self.form_error = Some(format!("The line was not added: {detail}"));
             self.status = format!(
-                "Line #{seq} was not added: the local save is unavailable or failed ({detail}). Entered values and editor recovery state were kept.{created_note}{linked_note}{barcode_note} If a catalog item was created it may legally remain; a retry reuses the same item/create command id and will not create another. No stock or ledger was posted and the row is not recorded."
+                "The line was not added: the local save is unavailable or failed ({detail}). Entered values and editor recovery state were kept.{created_note}{linked_note}{barcode_note} If a catalog item was created it may legally remain; a retry reuses the same item/create command id and will not create another. No stock or ledger was posted and the row is not recorded."
             );
             self.status_kind = StatusKind::Warning;
         }
@@ -4401,9 +4680,12 @@ impl PurchaseEntryView {
 
         self.supplier_party_id = None;
         self.supplier_linked_name = None;
+        self.supplier_saved = None;
+        let today = self.today_text();
+        self.auto_bill_date = (!today.trim().is_empty()).then_some(today.clone());
         set_text(&self.supplier.invoice_number, "", cx);
         // The invoice date defaults to today on every new bill.
-        set_text(&self.supplier.bill_date, self.today_text(), cx);
+        set_text(&self.supplier.bill_date, today, cx);
         set_text(&self.supplier.supplier_name, "", cx);
         set_text(&self.supplier.contact, "", cx);
         set_text(&self.supplier.gstin, "", cx);
@@ -4760,6 +5042,10 @@ impl PurchaseEntryView {
         self.bill_discount_mode = DiscountMode::from_key(capture.adjustment.discount_mode.as_key());
 
         self.supplier_party_id = capture.supplier.party_id;
+        self.supplier_saved = None;
+        // An opened document keeps its stored bill date. Clearing the marker
+        // means a later page activation or midnight rollover never moves it.
+        self.auto_bill_date = None;
         let (display_name, display_contact, display_address, display_gstin, display_email) =
             match &loaded.party_display {
                 PartyDisplay::Linked {
@@ -4874,10 +5160,6 @@ impl PurchaseEntryView {
         window.focus_next();
     }
 
-    /// Slide the sidebar out when the cursor reaches the left edge and hide it
-    /// once the cursor travels into the content area. The hysteresis band past
-    /// the sidebar width keeps the rail from flickering at the boundary, and an
-    /// explicit pin (toggle button) overrides hover handling entirely.
     /// Close the saved-bill search popup on any click that did not land inside
     /// it. The popup container marks its own mousedown first (descendants run
     /// before this root listener in the bubble phase), so a click on Apply, a
@@ -4892,23 +5174,6 @@ impl PurchaseEntryView {
         self.search_popup_clicked = false;
         if !clicked_in_popup && self.search_checked {
             self.search_checked = false;
-            cx.notify();
-        }
-    }
-
-    fn on_mouse_move(&mut self, _: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
-        const SIDEBAR_EDGE_REVEAL_PX: f32 = 10.0;
-        const SIDEBAR_WIDTH_PX: f32 = 232.0;
-        const SIDEBAR_HYSTERESIS_PX: f32 = 36.0;
-
-        let x = f32::from(window.mouse_position().x);
-        // Open when pinned, when the cursor is at the reveal edge, or while it
-        // stays within the sidebar plus a hysteresis band past its width.
-        let open = self.sidebar_pinned
-            || x <= SIDEBAR_EDGE_REVEAL_PX
-            || (self.sidebar_open && x <= SIDEBAR_WIDTH_PX + SIDEBAR_HYSTERESIS_PX);
-        if open != self.sidebar_open {
-            self.sidebar_open = open;
             cx.notify();
         }
     }
@@ -5164,7 +5429,6 @@ impl Render for PurchaseEntryView {
             .on_action(cx.listener(Self::on_focus_next))
             .on_action(cx.listener(Self::on_focus_prev))
             .on_action(cx.listener(Self::on_dismiss))
-            .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_global_mouse_down))
             .on_action(cx.listener(Self::on_next_field))
             .on_action(cx.listener(Self::on_add_item))
@@ -5180,42 +5444,54 @@ impl Render for PurchaseEntryView {
 impl PurchaseEntryView {
     fn render_toast(&self) -> Option<Div> {
         let toast = self.toast.as_ref()?;
-        let (fg, bg, border) = match toast.kind {
-            StatusKind::Info => (theme::accent(), theme::accent_soft(), theme::accent()),
-            StatusKind::Warning => (theme::warning(), theme::warning_soft(), theme::warning()),
-            StatusKind::Error => (theme::danger(), theme::danger_soft(), theme::danger()),
+        let (bg, border, label) = match toast.kind {
+            // A successful manual save is the green success variant.
+            StatusKind::Info => (theme::success(), theme::success_hover(), "Saved"),
+            StatusKind::Warning => (theme::warning(), theme::warning(), "Warning"),
+            StatusKind::Error => (theme::danger(), theme::danger(), "Error"),
         };
+        let ink = theme::white();
         Some(
             div()
                 .absolute()
-                .right(px(16.))
-                .bottom(px(64.))
-                .max_w(px(380.))
+                .right(px(20.))
+                .bottom(px(72.))
+                .w(px(420.))
+                .max_w(px(460.))
                 .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .px_3()
-                .py_2()
-                .rounded_md()
+                .flex_col()
+                .gap_1()
+                .px(px(16.))
+                .py(px(14.))
+                .rounded_lg()
                 .border_1()
                 .border_color(border)
                 .bg(bg)
-                .shadow_lg()
+                .text_color(ink)
+                .shadow_xl()
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(ink)
+                        .opacity(0.82)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.5))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(fg)
+                        .text_color(ink)
+                        .whitespace_normal()
                         .child(toast.message.clone()),
                 )
-                .children((toast.kind != StatusKind::Error).then(|| {
+                .child(
                     div()
-                        .text_size(px(9.))
-                        .text_color(fg)
-                        .opacity(0.7)
-                        .child("saved locally")
-                })),
+                        .text_size(px(10.))
+                        .text_color(ink)
+                        .opacity(0.78)
+                        .child("Saved locally · this confirmation closes automatically"),
+                ),
         )
     }
 
@@ -5595,6 +5871,12 @@ impl PurchaseEntryView {
                 theme::accent(),
                 theme::accent_soft_2(),
             ),
+            ButtonStyle::Success => (
+                theme::success(),
+                theme::success_ink(),
+                theme::success(),
+                theme::success_hover(),
+            ),
             ButtonStyle::Disabled => (
                 theme::panel_alt(),
                 theme::ink_muted(),
@@ -5798,29 +6080,9 @@ fn optional_catalog_text(raw: &str) -> Option<String> {
 }
 
 /// Same-name supplier advisory only; duplicate parties are never merged or
-/// auto-linked.
+/// auto-linked by name alone.
 fn same_supplier_name(left: &str, right: &str) -> bool {
     left.trim().eq_ignore_ascii_case(right.trim())
-}
-
-/// `true` when the typed contact set equals the stored party exactly — every
-/// provided field trimmed and ASCII-case-insensitive, missing-on-one-side
-/// never matches, and an all-empty set only matches an all-empty party.
-fn same_supplier_details(
-    matched: &jainam_inventory::storage::CatalogPartyMatch,
-    phone: Option<&str>,
-    gstin: Option<&str>,
-    email: Option<&str>,
-    address: Option<&str>,
-) -> bool {
-    let equal = |stored: &str, typed: Option<&str>| match typed {
-        Some(typed) => !typed.trim().is_empty() && stored.trim().eq_ignore_ascii_case(typed.trim()),
-        None => stored.trim().is_empty(),
-    };
-    equal(&matched.phone, phone)
-        && equal(&matched.gstin, gstin)
-        && equal(&matched.email, email)
-        && equal(&matched.address, address)
 }
 
 const LOCAL_DB_UNAVAILABLE_TITLE: &str = "Local inventory database could not be opened";
@@ -6066,6 +6328,51 @@ mod tests {
     }
 
     #[test]
+    fn bill_errors_are_reported_before_payment_validation() {
+        let invalid = bill_completion_blocker(
+            true,
+            &BillPreview::Invalid(
+                "Bill discount cannot exceed the amount being discounted".to_string(),
+            ),
+        )
+        .expect("an invalid bill blocks completion");
+        assert!(invalid.contains("Bill discount cannot exceed the amount being discounted"));
+        assert!(!invalid.contains("priced item"));
+
+        let empty = bill_completion_blocker(false, &BillPreview::Invalid("ignored".to_string()))
+            .expect("a bill with no lines blocks completion");
+        assert!(empty.contains("at least one item line"));
+
+        let ready = BillPreview::Ready(BillAmounts {
+            items_total: rust_decimal::Decimal::from(100),
+            item_gst: rust_decimal::Decimal::ZERO,
+            bill_discount: rust_decimal::Decimal::ZERO,
+            freight: rust_decimal::Decimal::ZERO,
+            roundoff: rust_decimal::Decimal::ZERO,
+            precision_adjustment: rust_decimal::Decimal::ZERO,
+            payable: rust_decimal::Decimal::from(100),
+        });
+        assert!(bill_completion_blocker(true, &ready).is_none());
+    }
+
+    #[test]
+    fn payment_validation_reports_an_unavailable_bill_total() {
+        let values = [PaymentValue {
+            payment_id: Uuid::new_v4(),
+            method: PaymentMethod::Cash,
+            amount: "10".to_string(),
+            reference: String::new(),
+        }];
+        match validate_payment_set(&values, None) {
+            PaymentSetValidation::Invalid { message } => {
+                assert!(message.contains("valid bill total"));
+                assert!(!message.contains("priced item"));
+            }
+            other => panic!("expected invalid, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn new_bill_snapshot_gets_new_document_and_clears_pending_state() {
         let old_document = Uuid::new_v4();
         let new_document = Uuid::new_v4();
@@ -6215,6 +6522,7 @@ mod tests {
         assert!(button_is_interactive(ButtonStyle::Primary));
         assert!(button_is_interactive(ButtonStyle::Secondary));
         assert!(button_is_interactive(ButtonStyle::Active));
+        assert!(button_is_interactive(ButtonStyle::Success));
     }
 
     #[test]

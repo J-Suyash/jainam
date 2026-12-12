@@ -173,6 +173,12 @@ impl ServerPanelState {
         window.focus(&self.bind_ip.read(cx).handle());
     }
 
+    /// Focus the bind-IP field, used when the shell's Server row opens the
+    /// page and the operator's next action is editing the address.
+    pub(super) fn focus_bind_ip(&self, window: &mut Window, cx: &App) {
+        window.focus(&self.bind_ip.read(cx).handle());
+    }
+
     pub(super) fn is_running(&self) -> bool {
         self.running.is_some()
     }

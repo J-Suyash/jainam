@@ -1,5 +1,50 @@
 # Changelog
 
+## 1.0.2
+
+**Ledger, item search, fiscal-year sale numbering, and the navigation fix.**
+Everything remains local-first and offline. The database migrates to schema 7.
+
+- **Ledger page**: one combined book derived from completed purchases and credit
+  sales only, with bill totals, per-entry payments, paid and unpaid balance, and
+  a running balance per party. Walk-in cash sales never appear. Existing
+  completed bills are picked up automatically; no manual backfill is needed.
+- **Item search page**: find an item by name substring or barcode prefix and open
+  its stock position plus every purchase/sale movement behind it. Each movement
+  opens the owning document.
+- **Stock page**: adds Purchased, On hand and Sold columns. Rows are clickable and
+  open the document behind the item's latest stock movement.
+- **History page**: adds a payment-method filter and a sale fiscal-period filter
+  (`25-26 · Q1`). The Draft filter and the custom filter-tab UI are hidden while
+  their storage remains intact.
+- **Sale invoice numbering**: a blank sale number is allocated on completion as
+  `JBH/YY-YY/NNNNN`, resetting each Indian fiscal year (April–March) and
+  continuing across quarters. While the field is blank the form shows a
+  read-only `Next invoice:` hint; the number is only consumed when the sale is
+  saved, so abandoned drafts leave no gaps. Typed numbers are preserved.
+- **Fiscal quarter** (Q1–Q4) is internal filtering metadata only; it never appears
+  in an invoice number or any printed string.
+- **Completion diagnostics**: the bill is now validated before payments, so an
+  invalid bill (for example a bill discount larger than the items total) reports
+  its real reason instead of the misleading "add a priced item" message. Payment
+  validation only runs once a valid bill total exists.
+- **Party saves**: a successful save turns the button solid green and reverts on
+  any identity-field edit. Repeating a save links or reuses the existing party
+  instead of creating duplicates. Toasts are larger elevated overlays.
+- **Dates** default from the live local clock and roll forward past midnight for
+  untouched purchase/sale forms and saved date ranges; edited or loaded dates are
+  never overwritten.
+- **Rows** are numbered compactly 1..n in the visible table order; the stable
+  internal `seq` used by drafts and sync is unchanged.
+- **Scrolling**: removes the nested vertical scroll on purchase and sale so the
+  wheel drives a single container.
+- **Barcodes** continue to auto-generate `J100000`–`J999999` when left blank.
+- **Navigation sidebar** slides in again instead of taking permanent space. The
+  shell owns a single sidebar listing Purchase entry, Sale entry, History, Stock,
+  Ledger and Item search, plus Sync and Server while Purchase is active.
+- Schema 7 adds nullable sale fiscal-period columns and a filtering index, and
+  backfills them from each stored bill date inside the migration transaction.
+
 ## 1.0.1
 
 **Sale entry, combined transaction history, and stock views.** Purchases still

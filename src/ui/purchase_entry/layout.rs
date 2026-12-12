@@ -17,7 +17,6 @@ impl PurchaseEntryView {
             .flex()
             .flex_row()
             .min_h_0()
-            .children(self.render_sidebar(cx))
             .child(
                 div()
                     .id("workspace-main")
@@ -103,126 +102,9 @@ impl PurchaseEntryView {
             .children(self.render_server_panel(cx))
     }
 
-    /// Left navigation rail. It slides in when the cursor reaches the window's
-    /// left edge (see `on_mouse_move`) or stays pinned open via the ☰ button.
-    /// It lists the pages so sync and server controls live off the workspace.
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<Div>> {
-        if !self.sidebar_open {
-            return None;
-        }
-        let server_running = self.server_panel.is_running();
-        div()
-            .id("sidebar")
-            .w(px(232.))
-            .flex_none()
-            .h_full()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .px_2()
-            .py_3()
-            .bg(theme::sidebar())
-            .border_r_1()
-            .border_color(theme::border())
-            .child(
-                div()
-                    .px_2()
-                    .pb_1()
-                    .text_size(px(9.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::ink_muted())
-                    .child("PAGES"),
-            )
-            .child(self.sidebar_item(
-                "Purchases",
-                "Enter and search bills",
-                self.purchases_nav_focus.clone(),
-                ButtonAction::NavPurchases,
-                self.nav_page == NavPage::Purchases,
-                cx,
-            ))
-            .child(self.sidebar_item(
-                "Sync",
-                "Connect to a sync server",
-                self.sync_toggle_focus.clone(),
-                ButtonAction::ToggleSync,
-                self.nav_page == NavPage::Sync,
-                cx,
-            ))
-            .child(self.sidebar_item(
-                "Server",
-                if server_running {
-                    "Running on this device"
-                } else {
-                    "Host a sync server"
-                },
-                self.server_toggle_focus.clone(),
-                ButtonAction::ToggleServer,
-                self.nav_page == NavPage::Server,
-                cx,
-            ))
-            .into()
-    }
-
-    /// Full-width sidebar row: label plus a one-line subtitle. Clicking routes
-    /// through the same ButtonAction dispatch as every other button.
-    fn sidebar_item(
-        &self,
-        label: &'static str,
-        subtitle: &str,
-        focus: FocusHandle,
-        action: ButtonAction,
-        active: bool,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<Div> {
-        div()
-            .id(button_element_id(action))
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap_0p5()
-            .px_3()
-            .py_2()
-            .rounded_md()
-            .border_1()
-            .border_color(if active {
-                theme::accent()
-            } else {
-                theme::border()
-            })
-            .bg(if active {
-                theme::accent_soft()
-            } else {
-                theme::panel()
-            })
-            .text_color(if active {
-                theme::accent()
-            } else {
-                theme::ink_soft()
-            })
-            .text_size(px(12.))
-            .font_weight(FontWeight::MEDIUM)
-            .track_focus(&focus)
-            .tab_stop(true)
-            .focus(|this| this.border_2().border_color(theme::warning()))
-            .cursor_pointer()
-            .hover(|this| this.bg(theme::accent_soft()))
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.handle_button(action, window, cx);
-            }))
-            .child(label)
-            .child(
-                div()
-                    .text_size(px(9.5))
-                    .text_color(if active {
-                        theme::accent()
-                    } else {
-                        theme::ink_muted()
-                    })
-                    .child(subtitle.to_string()),
-            )
-    }
-
+    /// Top strip for the purchase workspace: the book title, the active page
+    /// label and the History/Keyboard controls. The app-level sidebar and its
+    /// pin toggle now live in the shell (`ui/shell.rs`).
     fn workspace_navigation(&self, cx: &mut Context<Self>) -> Div {
         div()
             .flex()
@@ -511,6 +393,7 @@ impl PurchaseEntryView {
                 .is_some();
         let catalog_available = self.local_store.is_some();
         let can_save_supplier = supplier_name_ready && catalog_available;
+        let supplier_saved_now = self.supplier_saved.is_some();
         let gstin_text = self.supplier.gstin.read(cx).content().to_string();
         let (gstin_note, gstin_color) = match gstin_progress(&gstin_text) {
             GstinProgress::Empty => (
@@ -676,7 +559,9 @@ impl PurchaseEntryView {
                         }),
                         self.supplier_create_focus.clone(),
                         ButtonAction::CreateSupplier,
-                        if can_save_supplier {
+                        if supplier_saved_now {
+                            ButtonStyle::Success
+                        } else if can_save_supplier {
                             ButtonStyle::Secondary
                         } else {
                             ButtonStyle::Disabled
@@ -1438,7 +1323,7 @@ impl PurchaseEntryView {
             .flex()
             .flex_col()
             .child(header)
-            .children(self.lines.iter().rev().map(|line| {
+            .children(self.lines.iter().rev().enumerate().map(|(row_index, line)| {
                 let tax = match line.tax_mode {
                     TaxMode::SgstCgst => {
                         format!("{}% + {}%", line.sgst, line.cgst)
@@ -1457,7 +1342,7 @@ impl PurchaseEntryView {
                         line.seq,
                         "seq",
                         EditField::Name,
-                        line.seq.to_string(),
+                        (row_index + 1).to_string(),
                         SEQ_WIDTH,
                         false,
                         cx,
@@ -1576,8 +1461,13 @@ impl PurchaseEntryView {
                 )
             });
 
+        // The page-level content scroll is the ONLY vertical scroll container
+        // in this workspace. The bill table grows with its rows and scrolls
+        // horizontally inside this page, so the wheel has exactly one vertical
+        // handler and never scrolls both the table and the page (GPUI bubbles
+        // wheel events to every scrollable ancestor).
         div()
-            .flex_1()
+            .flex_none()
             .min_h(px(96.))
             .min_w_0()
             .flex()
@@ -1608,10 +1498,7 @@ impl PurchaseEntryView {
             .child(
                 div()
                     .id("workspace-table-scroll")
-                    .flex_1()
-                    .min_h_0()
                     .min_w_0()
-                    .overflow_y_scroll()
                     .child(
                         div()
                             .flex()

@@ -71,6 +71,22 @@ pub struct HistoryFilter {
     /// Literal, case-insensitive substring over number and party name.
     #[serde(default)]
     pub query: Option<String>,
+    /// Payment method (the stored `purchase_payments.method` /
+    /// `sale_payments.method` text) that at least one active payment on the
+    /// document's current/last completed revision must carry. `None` (or blank
+    /// text) means any method, including bills with no payment at all.
+    #[serde(default)]
+    pub payment_method: Option<String>,
+    /// Sale-only filter: the fiscal year start (`2025` for `25-26`) recorded on
+    /// the sale document. `None` means any fiscal year. Purchases are not
+    /// affected by this field, matching the sale-only period metadata.
+    #[serde(default)]
+    pub fiscal_year_start: Option<i32>,
+    /// Sale-only filter: the internal fiscal quarter (`1..=4`; Q1 = Apr–Jun,
+    /// Q2 = Jul–Sep, Q3 = Oct–Dec, Q4 = Jan–Mar). Out-of-range values are
+    /// ignored rather than matching nothing. Never part of a sale number.
+    #[serde(default)]
+    pub quarter: Option<u8>,
 }
 
 /// The kind of one history row's document.
@@ -93,6 +109,17 @@ pub enum HistoryDocumentKind {
 pub enum HistoryStatus {
     Draft,
     Completed,
+}
+
+/// One fiscal period that exists on at least one sale document, for populating
+/// the History quarter filter. Quarter is internal filtering metadata and never
+/// appears in a sale number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SalePeriod {
+    /// Gregorian year in which the fiscal year starts (April), e.g. `2025`.
+    pub fiscal_year_start: i32,
+    /// Indian fiscal quarter, `1..=4` (Q1 = Apr–Jun … Q4 = Jan–Mar).
+    pub quarter: u8,
 }
 
 /// One combined history row: one per typed document, purchases and sales
@@ -154,6 +181,7 @@ pub struct HistoryTab {
 fn history_branch_sql(
     documents_table: &str,
     completions_table: &str,
+    payments_table: &str,
     party_column: &str,
     name_text_column: &str,
     number_column: &str,
@@ -161,6 +189,9 @@ fn history_branch_sql(
     kind_literal: &str,
     status: HistoryStatusFilter,
     pattern_index: Option<usize>,
+    method_index: Option<usize>,
+    fiscal_year_index: Option<usize>,
+    quarter_index: Option<usize>,
     from_index: usize,
     to_index: usize,
 ) -> String {
@@ -170,6 +201,32 @@ fn history_branch_sql(
         HistoryStatusFilter::Completed => {
             " AND d.current_completed_revision IS NOT NULL".to_owned()
         }
+    };
+    // Active payments are exactly the last completed revision's set: an edit
+    // that has not been completed leaves the previous completion's active rows
+    // untouched, and a re-completion voids the old set before inserting the new
+    // one. Matching the stored method text case-insensitively keeps the derived
+    // method list usable even when older rows were written with different case.
+    let method_condition = match method_index {
+        Some(index) => format!(
+            " AND EXISTS (SELECT 1 FROM {payments} AS pay
+                           WHERE pay.document_id = d.id AND pay.status = 'active'
+                             AND pay.method = ?{index} COLLATE NOCASE)",
+            payments = payments_table,
+            index = index,
+        ),
+        None => String::new(),
+    };
+    // Sale-only fiscal period tags. Both placeholders are always bound together
+    // for the sale branch (NULL means "any"), so the shared statement can bind
+    // once for every branch. The purchase branch passes `None` and is never
+    // restricted by these tags.
+    let period_condition = match (fiscal_year_index, quarter_index) {
+        (Some(year_index), Some(quarter_index)) => format!(
+            " AND (?{year_index} IS NULL OR d.fiscal_year_start = ?{year_index})
+              AND (?{quarter_index} IS NULL OR d.fiscal_quarter = ?{quarter_index})",
+        ),
+        _ => String::new(),
     };
     let text_condition = match pattern_index {
         Some(index) => format!(
@@ -193,7 +250,7 @@ fn history_branch_sql(
          LEFT JOIN {completions} AS c
                 ON c.document_id = d.id AND c.revision = d.current_completed_revision
          WHERE {text_condition}(?{from} IS NULL OR {BILL_DATE_KEY_SQL} >= ?{from})
-           AND (?{to} IS NULL OR {BILL_DATE_KEY_SQL} <= ?{to}){status}",
+           AND (?{to} IS NULL OR {BILL_DATE_KEY_SQL} <= ?{to}){status}{method}{period}",
         kind = kind_literal,
         documents = documents_table,
         completions = completions_table,
@@ -205,6 +262,8 @@ fn history_branch_sql(
         from = from_index,
         to = to_index,
         status = status_condition,
+        method = method_condition,
+        period = period_condition,
     )
 }
 
@@ -231,7 +290,18 @@ impl LocalStore {
     /// silently drops that bound — the template's behavior, kept verbatim so
     /// both entry paths agree. The query is a literal, case-insensitive
     /// substring over the number and the party display name with `%` and `_`
-    /// matched literally via `LIKE … ESCAPE '\'`.
+    /// matched literally via `LIKE … ESCAPE '\'`. A chosen payment method
+    /// (`payment_method`) keeps only documents whose current/last completed
+    /// revision has at least one active payment row (`status = 'active'`) with
+    /// that method; blank or `None` places no method restriction. The match is
+    /// case-insensitive against the stored method text.
+    ///
+    /// The sale-only `fiscal_year_start`/`quarter` fields restrict only the SALE
+    /// branch (quarter `1..=4` is the internal Indian fiscal quarter; an
+    /// out-of-range value is ignored). Purchases are never restricted by these
+    /// tags, matching the fact that fiscal period metadata exists only on sale
+    /// documents. NULL period columns (blank/unparseable bill dates, old rows
+    /// before backfill) remain visible whenever no period filter is supplied.
     ///
     /// # Paid/balance
     ///
@@ -265,12 +335,53 @@ impl LocalStore {
             .map(str::trim)
             .filter(|query| !query.is_empty())
             .map(|query| format!("%{}%", escape_like(query)));
+        let method = filter
+            .payment_method
+            .as_deref()
+            .map(str::trim)
+            .filter(|method| !method.is_empty())
+            .map(str::to_owned);
+        // Sale-only fiscal period filters. An out-of-range quarter is ignored
+        // instead of matching nothing.
+        let fiscal_year_start = filter.fiscal_year_start;
+        let quarter = filter.quarter.filter(|quarter| (1..=4).contains(quarter));
+        let has_sale_branch = matches!(
+            filter.kind,
+            HistoryKindFilter::All | HistoryKindFilter::Sale
+        );
 
         // Placeholder numbering: SQLite numbers ?N across the whole statement,
         // and both branches spell identical conditions, so one bound value
-        // serves every branch. With a query bound it is ?1 and the dates shift
-        // to ?2/?3; without it the dates are ?1/?2.
-        let (from_index, to_index) = if pattern.is_some() { (2, 3) } else { (1, 2) };
+        // serves every branch. Bind order is query text, payment method, the
+        // date bounds, then the sale-only fiscal period tags.
+        let mut next_index = 1;
+        let pattern_index = pattern.as_ref().map(|_| {
+            let index = next_index;
+            next_index += 1;
+            index
+        });
+        let method_index = method.as_ref().map(|_| {
+            let index = next_index;
+            next_index += 1;
+            index
+        });
+        let from_index = next_index;
+        next_index += 1;
+        let to_index = next_index;
+        next_index += 1;
+        // Only the sale branch references these placeholders, so only bind them
+        // when a sale branch is present (a purchase-only query would otherwise
+        // receive unused parameters).
+        let fiscal_year_index = if has_sale_branch {
+            Some(next_index)
+        } else {
+            None
+        };
+        let quarter_index = if has_sale_branch {
+            Some(next_index + 1)
+        } else {
+            None
+        };
         let mut branches = Vec::new();
         if matches!(
             filter.kind,
@@ -279,31 +390,36 @@ impl LocalStore {
             branches.push(history_branch_sql(
                 "purchase_documents",
                 "purchase_completions",
+                "purchase_payments",
                 "supplier_party_id",
                 "supplier_name_text",
                 "supplier_invoice_number",
                 "saved_payable",
                 "purchase",
                 filter.status,
-                if pattern.is_some() { Some(1) } else { None },
+                pattern_index,
+                method_index,
+                None,
+                None,
                 from_index,
                 to_index,
             ));
         }
-        if matches!(
-            filter.kind,
-            HistoryKindFilter::All | HistoryKindFilter::Sale
-        ) {
+        if has_sale_branch {
             branches.push(history_branch_sql(
                 "sale_documents",
                 "sale_completions",
+                "sale_payments",
                 "customer_party_id",
                 "customer_name_text",
                 "sale_number",
                 "saved_total",
                 "sale",
                 filter.status,
-                if pattern.is_some() { Some(1) } else { None },
+                pattern_index,
+                method_index,
+                fiscal_year_index,
+                quarter_index,
                 from_index,
                 to_index,
             ));
@@ -313,8 +429,23 @@ impl LocalStore {
         if let Some(pattern) = &pattern {
             binds.push(Value::Text(pattern.clone()));
         }
+        if let Some(method) = &method {
+            binds.push(Value::Text(method.clone()));
+        }
         binds.push(from_key.map(Value::Text).unwrap_or(Value::Null));
         binds.push(to_key.map(Value::Text).unwrap_or(Value::Null));
+        if has_sale_branch {
+            binds.push(
+                fiscal_year_start
+                    .map(|year| Value::Integer(i64::from(year)))
+                    .unwrap_or(Value::Null),
+            );
+            binds.push(
+                quarter
+                    .map(|quarter| Value::Integer(i64::from(quarter)))
+                    .unwrap_or(Value::Null),
+            );
+        }
         binds.push(Value::Integer(limit));
         binds.push(Value::Integer(offset));
 
@@ -403,6 +534,64 @@ impl LocalStore {
             });
         }
         Ok(results)
+    }
+
+    /// Distinct payment-method labels stored on active purchase and sale
+    /// payments, for the History payment-method filter.
+    ///
+    /// Derived from the stored `method` text — never a hard-coded list — so the
+    /// UI offers exactly the methods this database has recorded. Case variants
+    /// collapse to one label because [`Self::search_history`] matches
+    /// case-insensitively. Voided payments and blank method text are excluded,
+    /// mirroring the filter's `status = 'active'` rule.
+    pub fn history_payment_methods(&self) -> Result<Vec<String>, StorageError> {
+        let mut statement = self.connection.prepare(
+            "SELECT method FROM (
+                 SELECT method FROM purchase_payments WHERE status = 'active'
+                 UNION ALL
+                 SELECT method FROM sale_payments WHERE status = 'active'
+             )
+             WHERE length(trim(method)) > 0
+             GROUP BY method COLLATE NOCASE
+             ORDER BY method COLLATE NOCASE",
+        )?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        let mut methods = Vec::new();
+        for row in rows {
+            methods.push(row?);
+        }
+        Ok(methods)
+    }
+
+    /// Distinct fiscal periods present on sale documents, for the History
+    /// quarter filter.
+    ///
+    /// Derived from the stored `fiscal_year_start`/`fiscal_quarter` columns
+    /// (written from each sale's bill date and backfilled for pre-v7 rows).
+    /// Rows with a blank/unparseable bill date carry NULL period columns and
+    /// are omitted here; they stay visible in history whenever no period filter
+    /// is applied. Ordered by fiscal year descending, then quarter ascending, so
+    /// the newest period is first. The quarter is internal metadata and never
+    /// appears in a sale number.
+    pub fn history_sale_periods(&self) -> Result<Vec<SalePeriod>, StorageError> {
+        let mut statement = self.connection.prepare(
+            "SELECT fiscal_year_start, fiscal_quarter
+             FROM sale_documents
+             WHERE fiscal_year_start IS NOT NULL AND fiscal_quarter IS NOT NULL
+             GROUP BY fiscal_year_start, fiscal_quarter
+             ORDER BY fiscal_year_start DESC, fiscal_quarter ASC",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(SalePeriod {
+                fiscal_year_start: row.get::<_, i32>(0)?,
+                quarter: row.get::<_, u8>(1)?,
+            })
+        })?;
+        let mut periods = Vec::new();
+        for row in rows {
+            periods.push(row?);
+        }
+        Ok(periods)
     }
 
     /// Create a history tab, appending it after every existing tab with a
@@ -923,6 +1112,24 @@ mod tests {
             .unwrap()
     }
 
+    fn purchase_payment(method: &str, amount: &str) -> PurchasePaymentInput {
+        PurchasePaymentInput {
+            payment_id: Uuid::new_v4(),
+            method: method.into(),
+            amount: amount.into(),
+            reference: String::new(),
+        }
+    }
+
+    fn sale_payment(method: &str, amount: &str) -> SalePaymentInput {
+        SalePaymentInput {
+            payment_id: Uuid::new_v4(),
+            method: method.into(),
+            amount: amount.into(),
+            reference: String::new(),
+        }
+    }
+
     fn set_updated_at_ms(store: &LocalStore, sql_table: &str, id: Uuid, value: i64) {
         store
             .connection
@@ -1044,6 +1251,128 @@ mod tests {
         assert_eq!(completed[0].document_id, completed_purchase);
         assert_eq!(completed[0].status, HistoryStatus::Completed);
         assert_eq!(completed[0].total, Some("200".to_owned()));
+    }
+
+    #[test]
+    fn history_payment_method_filter_matches_any_active_payment_and_only_matching_bills() {
+        let mut store = LocalStore::in_memory().unwrap();
+        let item_id = insert_item(&store, "History Book", None);
+
+        // Completed bills with an active payment set...
+        let cheque_purchase = purchase_draft(&mut store, "P-CHEQUE", "01/12/2026", "Vendor", None);
+        complete_purchase(
+            &mut store,
+            cheque_purchase,
+            item_id,
+            "1",
+            "100",
+            vec![purchase_payment("Cheque", "100")],
+        );
+        let mixed_purchase = purchase_draft(&mut store, "P-MIX", "02/12/2026", "Vendor", None);
+        complete_purchase(
+            &mut store,
+            mixed_purchase,
+            item_id,
+            "1",
+            "100",
+            vec![
+                purchase_payment("Cash", "50"),
+                purchase_payment("UPI", "50"),
+            ],
+        );
+        let upi_sale = sale_draft(&mut store, "S-UPI", "03/12/2026", "Walk-in", None);
+        complete_sale(
+            &mut store,
+            upi_sale,
+            item_id,
+            "1",
+            "100",
+            vec![sale_payment("UPI", "100")],
+        );
+        // ...completed with no payments and a never-completed draft.
+        let unpaid_sale = sale_draft(&mut store, "S-UNPAID", "04/12/2026", "Walk-in", None);
+        complete_sale(&mut store, unpaid_sale, item_id, "1", "50", vec![]);
+        let _draft_sale = sale_draft(&mut store, "S-DRAFT", "05/12/2026", "Walk-in", None);
+
+        let numbers_for = |store: &LocalStore, method: Option<&str>| {
+            let mut filter = HistoryFilter::default();
+            filter.payment_method = method.map(str::to_owned);
+            let mut numbers = rows_of(store, &filter)
+                .into_iter()
+                .map(|row| row.number)
+                .collect::<Vec<_>>();
+            numbers.sort();
+            numbers
+        };
+
+        // No method (and blank text) places no restriction: bills without any
+        // payment match only this case.
+        assert_eq!(numbers_for(&store, None).len(), 5);
+        assert_eq!(numbers_for(&store, Some("  ")).len(), 5);
+        let all = numbers_for(&store, None);
+        assert!(all.contains(&"S-UNPAID".to_owned()));
+        assert!(all.contains(&"S-DRAFT".to_owned()));
+
+        // A bill matches when ANY active payment carries the method, and the
+        // stored text is compared case-insensitively. Bills with no payment
+        // (S-UNPAID, S-DRAFT) never match a concrete method.
+        assert_eq!(
+            numbers_for(&store, Some("cheque")),
+            vec!["P-CHEQUE".to_owned()]
+        );
+        assert_eq!(
+            numbers_for(&store, Some("ChEqUe")),
+            vec!["P-CHEQUE".to_owned()]
+        );
+        assert_eq!(numbers_for(&store, Some("cash")), vec!["P-MIX".to_owned()]);
+        assert_eq!(
+            numbers_for(&store, Some("upi")),
+            vec!["P-MIX".to_owned(), "S-UPI".to_owned()]
+        );
+        // A method no active payment uses matches nothing.
+        assert!(numbers_for(&store, Some("card")).is_empty());
+
+        // The derived list is exactly the active stored methods, distinct and
+        // case-insensitively ordered.
+        let mut methods = store
+            .history_payment_methods()
+            .unwrap()
+            .into_iter()
+            .map(|method| method.to_ascii_lowercase())
+            .collect::<Vec<_>>();
+        methods.sort();
+        assert_eq!(
+            methods,
+            vec!["cash".to_owned(), "cheque".to_owned(), "upi".to_owned()]
+        );
+
+        // Re-completing replaces the active payment set (void + reinsert), so
+        // the old method stops matching and leaves the derived list.
+        complete_purchase(
+            &mut store,
+            cheque_purchase,
+            item_id,
+            "1",
+            "100",
+            vec![purchase_payment("Card", "100")],
+        );
+        assert!(numbers_for(&store, Some("cheque")).is_empty());
+        assert_eq!(
+            numbers_for(&store, Some("card")),
+            vec!["P-CHEQUE".to_owned()]
+        );
+        assert_eq!(numbers_for(&store, Some("cash")), vec!["P-MIX".to_owned()]);
+        let mut methods = store
+            .history_payment_methods()
+            .unwrap()
+            .into_iter()
+            .map(|method| method.to_ascii_lowercase())
+            .collect::<Vec<_>>();
+        methods.sort();
+        assert_eq!(
+            methods,
+            vec!["card".to_owned(), "cash".to_owned(), "upi".to_owned()]
+        );
     }
 
     #[test]
@@ -1550,11 +1879,18 @@ mod tests {
         filter.from_date = Some("01/12/2026".into());
         filter.to_date = Some("15/12/2026".into());
         filter.query = Some("north".into());
+        filter.payment_method = Some("UPI".into());
+        filter.fiscal_year_start = Some(2025);
+        filter.quarter = Some(4);
         let text = serde_json::to_string(&filter).unwrap();
         assert_eq!(
             serde_json::from_str::<HistoryFilter>(&text).unwrap(),
             filter
         );
+        let restored = serde_json::from_str::<HistoryFilter>(&text).unwrap();
+        assert_eq!(restored.payment_method, Some("UPI".to_owned()));
+        assert_eq!(restored.fiscal_year_start, Some(2025));
+        assert_eq!(restored.quarter, Some(4));
 
         // Every field is optional: `{}` is the All-equivalent filter.
         assert_eq!(
@@ -1567,5 +1903,105 @@ mod tests {
         assert_eq!(partial.status, HistoryStatusFilter::All);
         assert_eq!(partial.from_date, None);
         assert_eq!(partial.query, Some("a_b".to_owned()));
+        assert_eq!(partial.payment_method, None);
+        assert_eq!(partial.fiscal_year_start, None);
+        assert_eq!(partial.quarter, None);
+    }
+
+    #[test]
+    fn history_sale_fiscal_year_and_quarter_filters_apply_only_to_sales() {
+        let mut store = LocalStore::in_memory().unwrap();
+        sale_draft(&mut store, "S-25-Q1", "15/05/2025", "Walk-in", None);
+        sale_draft(&mut store, "S-25-Q2", "15/08/2025", "Walk-in", None);
+        sale_draft(&mut store, "S-25-Q4", "15/02/2026", "Walk-in", None);
+        sale_draft(&mut store, "S-26-Q1", "15/05/2026", "Walk-in", None);
+        purchase_draft(&mut store, "P-2025", "15/05/2025", "Vendor", None);
+
+        let numbers = |store: &LocalStore, filter: &HistoryFilter| {
+            let mut numbers = rows_of(store, filter)
+                .into_iter()
+                .map(|row| row.number)
+                .collect::<Vec<_>>();
+            numbers.sort();
+            numbers
+        };
+
+        // Fiscal-year-only over sales.
+        let mut filter = HistoryFilter::default();
+        filter.kind = HistoryKindFilter::Sale;
+        filter.fiscal_year_start = Some(2025);
+        assert_eq!(
+            numbers(&store, &filter),
+            vec!["S-25-Q1", "S-25-Q2", "S-25-Q4"]
+        );
+
+        // Fiscal year + quarter narrows further; the sequence is never used
+        // for filtering, and Q1 spans April–June only.
+        filter.quarter = Some(1);
+        assert_eq!(numbers(&store, &filter), vec!["S-25-Q1"]);
+
+        // An out-of-range quarter is ignored rather than matching nothing.
+        filter.quarter = Some(9);
+        assert_eq!(
+            numbers(&store, &filter),
+            vec!["S-25-Q1", "S-25-Q2", "S-25-Q4"]
+        );
+
+        // Sale-only: with kind=All the unfiltered purchase stays visible while
+        // sales are restricted by the fiscal tags.
+        let mut all = filter.clone();
+        all.kind = HistoryKindFilter::All;
+        all.quarter = Some(2);
+        assert_eq!(numbers(&store, &all), vec!["P-2025", "S-25-Q2"]);
+
+        // An absent fiscal year constrains only the quarter across all years.
+        let mut any_year = HistoryFilter::default();
+        any_year.kind = HistoryKindFilter::Sale;
+        any_year.quarter = Some(1);
+        assert_eq!(numbers(&store, &any_year), vec!["S-25-Q1", "S-26-Q1"]);
+    }
+
+    #[test]
+    fn history_sale_periods_lists_distinct_present_periods_newest_first() {
+        let mut store = LocalStore::in_memory().unwrap();
+        sale_draft(&mut store, "S-25-Q1-A", "01/04/2025", "Walk-in", None);
+        sale_draft(&mut store, "S-25-Q1-B", "30/06/2025", "Walk-in", None);
+        sale_draft(&mut store, "S-25-Q2", "01/07/2025", "Walk-in", None);
+        sale_draft(&mut store, "S-25-Q4", "15/01/2026", "Walk-in", None);
+        sale_draft(&mut store, "S-26-Q1", "01/04/2026", "Walk-in", None);
+        sale_draft(&mut store, "S-BLANK", "", "Walk-in", None);
+        purchase_draft(&mut store, "P-IGNORED", "15/05/2025", "Vendor", None);
+
+        let periods = store.history_sale_periods().unwrap();
+        assert_eq!(
+            periods,
+            vec![
+                SalePeriod {
+                    fiscal_year_start: 2026,
+                    quarter: 1
+                },
+                SalePeriod {
+                    fiscal_year_start: 2025,
+                    quarter: 1
+                },
+                SalePeriod {
+                    fiscal_year_start: 2025,
+                    quarter: 2
+                },
+                SalePeriod {
+                    fiscal_year_start: 2025,
+                    quarter: 4
+                },
+            ],
+            "distinct sale-only periods, newest fiscal year first; blank dates omitted"
+        );
+
+        // The blank-date sale still appears in history when no period filter is
+        // applied, so NULL period columns never hide old/odd rows.
+        let rows = rows_of(&store, &HistoryFilter::default());
+        assert!(
+            rows.iter().any(|row| row.number == "S-BLANK"),
+            "a sale without a parseable bill date must remain listed"
+        );
     }
 }

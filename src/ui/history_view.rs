@@ -16,9 +16,12 @@
 //!   edits — the tab is the source of truth on switch.
 //! * Edits to the controls are **staged**: the list refreshes only on **Apply
 //!   filter**, on **Save filter to tab**, on tab switch, and when the page is
-//!   re-activated. This is the simplest coherent model: there is exactly one
-//!   *applied* filter driving the current rows ([`HistoryView::applied`]), and
-//!   the visible controls may be ahead of it.
+//!   re-activated. One exception is the sale fiscal-period chip row: selecting
+//!   a period (or its All) applies the visible filter immediately so the period
+//!   constraint takes effect through the same `search_history` path. This is
+//!   the simplest coherent model: there is exactly one *applied* filter driving
+//!   the current rows ([`HistoryView::applied`]), and the visible controls may
+//!   be ahead of it.
 //! * **Save filter to tab** applies the visible controls first (validating the
 //!   date bounds) and then persists that exact filter through
 //!   [`LocalStore::update_history_tab_filter`]. The All tab has nothing to
@@ -54,9 +57,10 @@ use gpui::{
 use jainam_inventory::pricing;
 use jainam_inventory::purchase_date as date;
 use jainam_inventory::purchase_document::parse_canonical;
+use jainam_inventory::sale_number::{fiscal_year_label, quarter_label};
 use jainam_inventory::storage::{
     HistoryDocumentKind, HistoryFilter, HistoryKindFilter, HistoryRow, HistoryStatusFilter,
-    HistoryTab, LocalStore,
+    HistoryTab, LocalStore, SalePeriod,
 };
 use uuid::Uuid;
 
@@ -106,23 +110,99 @@ impl HistoryAction {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum FilterChoice {
     Kind(HistoryKindFilter),
     Status(HistoryStatusFilter),
+    /// `Some(method)` selects one payment method; `None` is "any method".
+    PaymentMethod(Option<String>),
+    /// `Some(period)` selects one sale fiscal year + internal quarter; `None`
+    /// clears both period fields ("any period").
+    SalePeriod(Option<SalePeriod>),
 }
 
 impl FilterChoice {
-    fn key(self) -> &'static str {
+    fn key(&self) -> String {
         match self {
-            Self::Kind(HistoryKindFilter::All) => "kind-all",
-            Self::Kind(HistoryKindFilter::Purchase) => "kind-purchase",
-            Self::Kind(HistoryKindFilter::Sale) => "kind-sale",
-            Self::Status(HistoryStatusFilter::All) => "status-all",
-            Self::Status(HistoryStatusFilter::Draft) => "status-draft",
-            Self::Status(HistoryStatusFilter::Completed) => "status-completed",
+            Self::Kind(HistoryKindFilter::All) => "kind-all".to_string(),
+            Self::Kind(HistoryKindFilter::Purchase) => "kind-purchase".to_string(),
+            Self::Kind(HistoryKindFilter::Sale) => "kind-sale".to_string(),
+            Self::Status(HistoryStatusFilter::All) => "status-all".to_string(),
+            Self::Status(HistoryStatusFilter::Draft) => "status-draft".to_string(),
+            Self::Status(HistoryStatusFilter::Completed) => "status-completed".to_string(),
+            Self::PaymentMethod(None) => "payment-all".to_string(),
+            Self::PaymentMethod(Some(method)) => {
+                format!("payment-{}", method.trim().to_ascii_lowercase())
+            }
+            Self::SalePeriod(None) => "period-all".to_string(),
+            Self::SalePeriod(Some(period)) => {
+                format!("period-{}-{}", period.fiscal_year_start, period.quarter)
+            }
         }
     }
+}
+
+/// Payment methods the filter always offers, even before any bill has recorded
+/// them. These are the stored `method` keys the purchase/sale entry pages write
+/// (`cash`, `upi`, `bank`); any other stored method is appended from the
+/// database by [`merged_payment_methods`].
+const BASE_PAYMENT_METHODS: [&str; 3] = ["cash", "upi", "bank"];
+
+/// Build the ordered payment-method choices: the base Cash/UPI/Bank set first,
+/// then every stored method that is not already represented (case-insensitive).
+fn merged_payment_methods(stored: &[String]) -> Vec<String> {
+    let mut methods: Vec<String> = BASE_PAYMENT_METHODS
+        .iter()
+        .map(|method| (*method).to_string())
+        .collect();
+    for raw in stored {
+        let raw = raw.trim();
+        if raw.is_empty()
+            || methods
+                .iter()
+                .any(|method| method.eq_ignore_ascii_case(raw))
+        {
+            continue;
+        }
+        methods.push(raw.to_string());
+    }
+    methods
+}
+
+/// Human label for a stored method key. Known keys are canonicalised (so
+/// `cash` shows as "Cash", `upi` as "UPI"); anything else is shown as stored.
+fn method_label(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "cash" => "Cash".to_string(),
+        "upi" => "UPI".to_string(),
+        "bank" => "Bank".to_string(),
+        "card" => "Card".to_string(),
+        "other" => "Other".to_string(),
+        _ => raw.trim().to_string(),
+    }
+}
+
+/// Filter label for one sale fiscal period, for example `25-26 · Q1`.
+///
+/// The quarter here is internal filtering metadata only. It is deliberately
+/// never fed back into a sale-number string or any invoice text.
+fn period_label(period: SalePeriod) -> String {
+    format!(
+        "{} · {}",
+        fiscal_year_label(period.fiscal_year_start),
+        quarter_label(period.quarter)
+    )
+}
+
+/// Insertion index that keeps `periods` ordered by fiscal year descending and
+/// quarter ascending, matching [`LocalStore::history_sale_periods`]. `None`
+/// means append, which is also correct for an empty list.
+fn period_insert_position(periods: &[SalePeriod], period: SalePeriod) -> Option<usize> {
+    periods.iter().position(|known| {
+        known.fiscal_year_start < period.fiscal_year_start
+            || (known.fiscal_year_start == period.fiscal_year_start
+                && known.quarter > period.quarter)
+    })
 }
 
 /// Read-only History page entity.
@@ -134,6 +214,17 @@ pub struct HistoryView {
     active_tab: Option<Uuid>,
     kind: HistoryKindFilter,
     status: HistoryStatusFilter,
+    /// Staged payment-method choice; `None` is "any method".
+    payment_method: Option<String>,
+    /// Methods offered by the filter: the base set merged with the methods this
+    /// database has actually recorded.
+    payment_methods: Vec<String>,
+    /// Staged sale fiscal-period choice; `None` is "any period".
+    fiscal_year_start: Option<i32>,
+    quarter: Option<u8>,
+    /// Fiscal periods that exist on sale documents, newest first as returned by
+    /// [`LocalStore::history_sale_periods`].
+    sale_periods: Vec<SalePeriod>,
     from: Entity<TextInput>,
     to: Entity<TextInput>,
     query: Entity<TextInput>,
@@ -157,6 +248,11 @@ impl HistoryView {
             active_tab: None,
             kind: HistoryKindFilter::All,
             status: HistoryStatusFilter::All,
+            payment_method: None,
+            payment_methods: merged_payment_methods(&[]),
+            fiscal_year_start: None,
+            quarter: None,
+            sale_periods: Vec::new(),
             from: text_input(cx, "dd/mm/yyyy"),
             to: text_input(cx, "dd/mm/yyyy"),
             query: text_input(cx, "Bill number or party"),
@@ -180,6 +276,8 @@ impl HistoryView {
         if let Err(message) = self.reload_tabs() {
             self.set_status(message, StatusKind::Warning);
         }
+        self.reload_payment_methods();
+        self.reload_sale_periods();
         self.select_tab(None, cx);
     }
 
@@ -191,6 +289,13 @@ impl HistoryView {
         if let Err(message) = self.reload_tabs() {
             self.set_status(message, StatusKind::Warning);
         }
+        self.reload_payment_methods();
+        self.reload_sale_periods();
+        // Keep a staged or applied period visible even if the re-read list no
+        // longer contains it (for example after another process removed every
+        // sale in that period); the filter itself is unchanged.
+        self.remember_sale_period(self.fiscal_year_start, self.quarter);
+        self.remember_sale_period(self.applied.fiscal_year_start, self.applied.quarter);
         if previous_tab.is_some() && self.active_tab.is_none() {
             // The selected stored tab disappeared (deleted elsewhere): fall
             // back to the built-in All filter instead of keeping its filter.
@@ -235,6 +340,53 @@ impl HistoryView {
         self.tabs.iter().find(|tab| tab.id == id)
     }
 
+    /// Merge the base Cash/UPI/Bank set with the methods this database has
+    /// recorded. A database read failure simply leaves the base set in place;
+    /// the method filter is a convenience, not a correctness gate.
+    fn reload_payment_methods(&mut self) {
+        let stored = self
+            .local_store
+            .as_ref()
+            .and_then(|store| store.history_payment_methods().ok())
+            .unwrap_or_default();
+        self.payment_methods = merged_payment_methods(&stored);
+    }
+
+    /// Read the fiscal periods that exist on sale documents. A database read
+    /// failure simply leaves the choice list empty ("All" only); the period
+    /// filter is a convenience, not a correctness gate.
+    fn reload_sale_periods(&mut self) {
+        self.sale_periods = self
+            .local_store
+            .as_ref()
+            .and_then(|store| store.history_sale_periods().ok())
+            .unwrap_or_default();
+    }
+
+    /// Ensure a period carried by a stored tab remains selectable even when no
+    /// sale document currently carries it. Kept newest-first like the query
+    /// result so the rendering order stays stable.
+    fn remember_sale_period(&mut self, year: Option<i32>, quarter: Option<u8>) {
+        let (Some(year), Some(quarter)) = (year, quarter) else {
+            return;
+        };
+        if !(1..=4).contains(&quarter)
+            || self
+                .sale_periods
+                .iter()
+                .any(|period| period.fiscal_year_start == year && period.quarter == quarter)
+        {
+            return;
+        }
+        let period = SalePeriod {
+            fiscal_year_start: year,
+            quarter,
+        };
+        let position =
+            period_insert_position(&self.sale_periods, period).unwrap_or(self.sale_periods.len());
+        self.sale_periods.insert(position, period);
+    }
+
     fn reload_tabs(&mut self) -> Result<(), String> {
         let Some(store) = self.local_store.as_ref() else {
             self.tabs.clear();
@@ -259,6 +411,27 @@ impl HistoryView {
     fn load_filter_into_controls(&mut self, filter: &HistoryFilter, cx: &mut Context<Self>) {
         self.kind = filter.kind;
         self.status = filter.status;
+        self.payment_method = filter
+            .payment_method
+            .as_deref()
+            .map(str::trim)
+            .filter(|method| !method.is_empty())
+            .map(str::to_owned);
+        // A stored method that is not in the current choice list is added so
+        // the active tab still round-trips visibly instead of silently
+        // dropping its filter.
+        if let Some(method) = self.payment_method.clone() {
+            if !self
+                .payment_methods
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(&method))
+            {
+                self.payment_methods.push(method);
+            }
+        }
+        self.fiscal_year_start = filter.fiscal_year_start;
+        self.quarter = filter.quarter.filter(|quarter| (1..=4).contains(quarter));
+        self.remember_sale_period(self.fiscal_year_start, self.quarter);
         let from = filter
             .from_date
             .as_deref()
@@ -413,6 +586,9 @@ impl HistoryView {
             from_date: from,
             to_date: to,
             query: (!query.is_empty()).then_some(query),
+            payment_method: self.payment_method.clone(),
+            fiscal_year_start: self.fiscal_year_start,
+            quarter: self.quarter,
         })
     }
 
@@ -420,6 +596,18 @@ impl HistoryView {
         match choice {
             FilterChoice::Kind(kind) => self.kind = kind,
             FilterChoice::Status(status) => self.status = status,
+            FilterChoice::PaymentMethod(method) => self.payment_method = method,
+            FilterChoice::SalePeriod(period) => {
+                self.fiscal_year_start = period.map(|period| period.fiscal_year_start);
+                self.quarter = period.map(|period| period.quarter);
+                // A fiscal period is a whole-list constraint, so selecting one
+                // (or All) applies the visible filter immediately through the
+                // same `search_history` path as the Apply button. Kind/status
+                // and payment chips stay staged as documented.
+                self.apply_filter_action(cx);
+                cx.notify();
+                return;
+            }
         }
         cx.notify();
     }
@@ -735,8 +923,11 @@ impl HistoryView {
             )
     }
 
-    fn render_tabs(&self, cx: &mut Context<Self>) -> Div {
-        let mut strip = div()
+    /// Built-in "All" view marker. Custom history tabs are disabled in the
+    /// product, so no stored tab strip and no add/rename/delete/move controls
+    /// are rendered; only the built-in All filter is shown.
+    fn render_tabs(&self, _cx: &mut Context<Self>) -> Div {
+        div()
             .flex_none()
             .flex()
             .flex_wrap()
@@ -747,84 +938,52 @@ impl HistoryView {
             .bg(theme::sidebar())
             .border_b_1()
             .border_color(theme::border())
-            .child(tab_button(None, "All", self.active_tab.is_none(), None, cx));
-        for tab in &self.tabs {
-            strip = strip.child(tab_button(
-                Some(tab.id),
-                tab.label.clone(),
-                self.active_tab == Some(tab.id),
-                tab.parse_warning.clone(),
-                cx,
-            ));
-        }
-        strip
+            .child(tab_button(None, "All", true, None, _cx))
     }
 
     fn render_tab_warning(&self) -> Option<Div> {
-        let tab = self.active_tab_record()?;
-        let warning = tab.parse_warning.as_ref()?;
-        Some(
-            div()
-                .flex_none()
-                .px_4()
-                .py_2()
-                .bg(theme::warning_soft())
-                .border_b_1()
-                .border_color(theme::warning())
-                .text_size(px(10.5))
-                .text_color(theme::warning())
-                .child(format!("Tab \"{}\": {warning}", tab.label)),
-        )
-    }
-
-    fn render_tab_actions(&self, cx: &mut Context<Self>) -> Div {
-        let enabled = self.active_tab.is_some();
-        let record = self.active_tab_record();
-        let can_move_left = record.is_some_and(|tab| tab.position > 0);
-        let can_move_right = record.is_some_and(|tab| tab.position + 1 < self.tabs.len());
-        div()
-            .flex()
-            .items_end()
-            .gap_2()
-            .child(field("Tab label", self.label.clone(), 210.))
-            .child(action_button(
-                "Add tab",
-                true,
-                false,
-                HistoryAction::AddTab,
-                cx,
-            ))
-            .child(action_button(
-                "Rename",
-                enabled,
-                false,
-                HistoryAction::RenameTab,
-                cx,
-            ))
-            .child(action_button(
-                "Delete",
-                enabled,
-                false,
-                HistoryAction::DeleteTab,
-                cx,
-            ))
-            .child(action_button(
-                "←",
-                can_move_left,
-                false,
-                HistoryAction::MoveLeft,
-                cx,
-            ))
-            .child(action_button(
-                "→",
-                can_move_right,
-                false,
-                HistoryAction::MoveRight,
-                cx,
-            ))
+        None
     }
 
     fn render_filters(&self, cx: &mut Context<Self>) -> Div {
+        // Payment-method choices: All, then every method in the merged list.
+        // Each map keeps the existing chip style, so this row is visually
+        // identical to the Kind/Status rows, and it wraps inside the fixed
+        // filter bar rather than adding a vertical scroll container.
+        let mut payment_choices = vec![self.choice(
+            "All",
+            self.payment_method.is_none(),
+            FilterChoice::PaymentMethod(None),
+            cx,
+        )];
+        for method in &self.payment_methods {
+            let active = self
+                .payment_method
+                .as_deref()
+                .is_some_and(|selected| selected.eq_ignore_ascii_case(method));
+            payment_choices.push(self.choice(
+                method_label(method),
+                active,
+                FilterChoice::PaymentMethod(Some(method.clone())),
+                cx,
+            ));
+        }
+        // Sale fiscal-period choices: All, then every period that exists on a
+        // sale document (newest first). Labels pair the fiscal year with the
+        // internal quarter; the quarter never enters an invoice number.
+        let any_period = self.fiscal_year_start.is_none() && self.quarter.is_none();
+        let mut period_choices =
+            vec![self.choice("All", any_period, FilterChoice::SalePeriod(None), cx)];
+        for period in &self.sale_periods {
+            let active = self.fiscal_year_start == Some(period.fiscal_year_start)
+                && self.quarter == Some(period.quarter);
+            period_choices.push(self.choice(
+                period_label(*period),
+                active,
+                FilterChoice::SalePeriod(Some(*period)),
+                cx,
+            ));
+        }
         div()
             .flex_none()
             .flex()
@@ -838,6 +997,7 @@ impl HistoryView {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_end()
                     .gap_4()
                     .child(
@@ -877,6 +1037,11 @@ impl HistoryView {
                             .gap_1()
                             .child(caption("Status"))
                             .child(
+                                // Drafts are temporarily disabled in the
+                                // product, so only All/Completed are offered.
+                                // The storage-level Draft filter remains; a
+                                // stored Draft tab still applies its filter as
+                                // read and simply shows neither chip selected.
                                 div()
                                     .flex()
                                     .gap_1()
@@ -887,23 +1052,34 @@ impl HistoryView {
                                         cx,
                                     ))
                                     .child(self.choice(
-                                        "Drafts",
-                                        self.status == HistoryStatusFilter::Draft,
-                                        FilterChoice::Status(HistoryStatusFilter::Draft),
-                                        cx,
-                                    ))
-                                    .child(self.choice(
                                         "Completed",
                                         self.status == HistoryStatusFilter::Completed,
                                         FilterChoice::Status(HistoryStatusFilter::Completed),
                                         cx,
                                     )),
                             ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(caption("Payment method"))
+                            .child(div().flex().flex_wrap().gap_1().children(payment_choices)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(caption("Sale fiscal period"))
+                            .child(div().flex().flex_wrap().gap_1().children(period_choices)),
                     ),
             )
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_end()
                     .gap_2()
                     .child(field("From date", self.from.clone(), 118.))
@@ -917,13 +1093,6 @@ impl HistoryView {
                         cx,
                     ))
                     .child(action_button(
-                        "Save filter to tab",
-                        self.active_tab.is_some(),
-                        false,
-                        HistoryAction::SaveFilter,
-                        cx,
-                    ))
-                    .child(action_button(
                         "Refresh",
                         true,
                         false,
@@ -931,24 +1100,24 @@ impl HistoryView {
                         cx,
                     )),
             )
-            .child(self.render_tab_actions(cx))
             .child(
                 div()
                     .text_size(px(9.5))
                     .text_color(theme::ink_muted())
                     .child(
-                        "Filter edits are staged until Apply filter; switching tabs loads that tab's saved filter. Save filter also persists the staged filter to the selected tab. Unrecognised dates are reported, never guessed.",
+                        "Filter edits are staged until Apply filter. Payment method matches bills that have at least one active payment in that method; bills with no payment match only All. The sale fiscal period restricts sale bills only; select Sales under Kind for a pure period view. Unrecognised dates are reported, never guessed.",
                     ),
             )
     }
 
     fn choice(
         &self,
-        label: &'static str,
+        label: impl Into<SharedString>,
         active: bool,
         choice: FilterChoice,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let label: SharedString = label.into();
         let (bg, fg, border) = if active {
             (theme::accent_soft(), theme::accent(), theme::accent())
         } else {
@@ -974,7 +1143,7 @@ impl HistoryView {
             .cursor_pointer()
             .hover(|this| this.bg(theme::accent_soft()))
             .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                this.choose(choice, cx);
+                this.choose(choice.clone(), cx);
             }))
             .child(label)
     }
@@ -1389,5 +1558,100 @@ mod tests {
     fn date_ordering_uses_the_calendar_not_lexicographic_text() {
         assert!(day_key("31/12/2025") < day_key("01/01/2026"));
         assert!(day_key("01/12/2026") < day_key("15/12/2026"));
+    }
+
+    #[test]
+    fn payment_method_choices_keep_the_base_set_then_append_stored_methods() {
+        let merged = merged_payment_methods(&[
+            "Cash".to_string(),
+            "card".to_string(),
+            "   ".to_string(),
+            "UPI".to_string(),
+            "Cheque".to_string(),
+        ]);
+        assert_eq!(
+            merged,
+            vec![
+                "cash".to_string(),
+                "upi".to_string(),
+                "bank".to_string(),
+                "card".to_string(),
+                "Cheque".to_string(),
+            ]
+        );
+
+        assert_eq!(method_label("cash"), "Cash");
+        assert_eq!(method_label("UPI"), "UPI");
+        assert_eq!(method_label("bank"), "Bank");
+        assert_eq!(method_label("card"), "Card");
+        assert_eq!(method_label("Cheque"), "Cheque");
+
+        assert_eq!(
+            FilterChoice::PaymentMethod(None).key(),
+            "payment-all".to_string()
+        );
+        assert_eq!(
+            FilterChoice::PaymentMethod(Some("UPI".to_string())).key(),
+            "payment-upi".to_string()
+        );
+    }
+
+    #[test]
+    fn fiscal_period_choices_pair_year_and_quarter_and_keep_quarter_out_of_numbers() {
+        let period = SalePeriod {
+            fiscal_year_start: 2025,
+            quarter: 1,
+        };
+        assert_eq!(period_label(period), "25-26 · Q1");
+        assert_eq!(
+            FilterChoice::SalePeriod(Some(period)).key(),
+            "period-2025-1".to_string()
+        );
+        assert_eq!(
+            FilterChoice::SalePeriod(None).key(),
+            "period-all".to_string()
+        );
+        // The quarter is filter metadata only; the sale-number formatter never
+        // embeds it.
+        let number = jainam_inventory::sale_number::format_sale_number(2025, 1);
+        assert_eq!(number, "JBH/25-26/00001");
+        assert!(!number.contains("Q"));
+    }
+
+    #[test]
+    fn stored_period_choices_stay_newest_first_with_quarters_ascending() {
+        let mut periods = vec![
+            SalePeriod {
+                fiscal_year_start: 2026,
+                quarter: 1,
+            },
+            SalePeriod {
+                fiscal_year_start: 2025,
+                quarter: 3,
+            },
+        ];
+        let period = SalePeriod {
+            fiscal_year_start: 2025,
+            quarter: 1,
+        };
+        let position = period_insert_position(&periods, period).unwrap_or(periods.len());
+        periods.insert(position, period);
+        assert_eq!(
+            periods,
+            vec![
+                SalePeriod {
+                    fiscal_year_start: 2026,
+                    quarter: 1
+                },
+                SalePeriod {
+                    fiscal_year_start: 2025,
+                    quarter: 1
+                },
+                SalePeriod {
+                    fiscal_year_start: 2025,
+                    quarter: 3
+                },
+            ]
+        );
     }
 }

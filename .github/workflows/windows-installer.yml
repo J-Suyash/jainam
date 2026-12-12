@@ -5,9 +5,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Version label without the leading v (example 1.0.1)
+        description: Version label without the leading v (example 1.0.2)
         required: true
-        default: 1.0.1
+        default: 1.0.2
       publish_release:
         description: Create/update the GitHub prerelease and attach assets
         type: boolean
@@ -86,8 +86,12 @@ jobs:
           JAINAM_DB_PATH to use a different existing inventory file.
 
           Pages: Purchase entry (stock in), Sale entry (stock out), combined
-          History, and Stock (quantity plus net-of-GST and GST-inclusive
-          valuation). Sidebar and top tabs switch pages without losing drafts.
+          History, Ledger (supplier payable and customer receivable book), Stock
+          (purchased / on hand / sold plus net-of-GST and GST-inclusive
+          valuation), and Item search (name or barcode, with movements). The
+          sidebar slides in from the left edge or pins open; the top tabs switch
+          pages without losing drafts. Blank sale numbers are allocated as
+          JBH/YY-YY/NNNNN per Indian fiscal year when the sale completes.
 
           Diagnostics are written to:
             %LOCALAPPDATA%\JainamBookHouse\logs\
@@ -194,7 +198,7 @@ jobs:
           [ordered]@{
             version = $version
             tag = "v$version"
-            schema_version = 6
+            schema_version = 7
             published_at = (Get-Date).ToUniversalTime().ToString("o")
             assets = $assets
           } | ConvertTo-Json -Depth 6 | Set-Content "$out\latest.json" -Encoding UTF8
@@ -210,11 +214,16 @@ jobs:
           Standalone executable: jainam-inventory-$version.exe.
 
           This is a native Windows build, so GPU shaders are embedded and no
-          runtime-shaders folder is required. New in this release: sale entry that
-          deducts stock, a combined purchase-and-sale history with saved filter
-          tabs, a stock view with net-of-GST and GST-inclusive valuation, sidebar
-          navigation, and sale synchronization. The database migrates to schema 6,
-          writing a version-named backup first and keeping the main filename static.
+          runtime-shaders folder is required. New in this release: a combined
+          Ledger for supplier payables and customer receivables (completed
+          purchases and credit sales only), item search by name or barcode with
+          movements, purchased/on-hand/sold stock columns with clickable
+          documents, payment and fiscal-period filters in History, and fiscal-year
+          sale numbering (JBH/YY-YY/NNNNN, resetting each April) with a
+          non-consuming next-invoice preview. Also fixes a misleading completion
+          error, keeps row numbers compact 1..n, and rolls untouched dates
+          forward automatically. The database migrates to schema 7, writing a
+          version-named backup first and keeping the main filename static.
 
           Limitations: not code-signed, and not manually GUI-tested on
           a physical Windows machine. Full accounting, authentication, label

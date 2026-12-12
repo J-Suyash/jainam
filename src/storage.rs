@@ -19,13 +19,19 @@ use crate::purchase_document::{
 
 mod completion;
 mod history;
+pub mod item_search;
+mod ledger;
 mod sale;
 mod stock;
 mod sync;
 
 pub use history::{
     HistoryDocumentKind, HistoryFilter, HistoryKindFilter, HistoryRow, HistoryStatusFilter,
-    HistoryTab,
+    HistoryTab, SalePeriod,
+};
+pub use item_search::{ItemMovement, ItemSearchResult};
+pub use ledger::{
+    LedgerBook, LedgerDocumentKind, LedgerEntry, LedgerParty, LedgerPartyKind, LedgerPayment,
 };
 pub use sale::{
     LoadedSaleDocument, SALE_COMPLETION_PENDING_OPERATION_SCHEMA, SALE_PENDING_OPERATION_SCHEMA,
@@ -45,15 +51,17 @@ pub use crate::purchase_document::{BARCODE_NUMBER_MAX, BARCODE_NUMBER_MIN, gener
 /// version 4 adds local completion, stock/payment/supplier/GST facts and item
 /// defaults; version 5 adds the offline sync seen/conflict/state tables;
 /// version 6 adds typed sale documents (no GST), sale completion/payment/stock
-/// facts and history filter tabs. The ordered migration runner preserves
-/// existing legacy rows.
-const SCHEMA_VERSION: i64 = 6;
+/// facts and history filter tabs; version 7 adds nullable fiscal-year/quarter
+/// metadata on `sale_documents` for fiscal-year sale numbers and period
+/// filtering. The ordered migration runner preserves existing legacy rows.
+const SCHEMA_VERSION: i64 = 7;
 const INITIAL_SCHEMA: &str = include_str!("../migrations/0001_initial.sql");
 const V2_SCHEMA: &str = include_str!("../migrations/0002_purchase_documents.sql");
 const V3_SCHEMA: &str = include_str!("../migrations/0003_purchase_item_commands.sql");
 const V4_SCHEMA: &str = include_str!("../migrations/0004_purchase_completion.sql");
 const V5_SCHEMA: &str = include_str!("../migrations/0005_sync.sql");
 const V6_SCHEMA: &str = include_str!("../migrations/0006_sales.sql");
+const V7_SCHEMA: &str = include_str!("../migrations/0007_sale_number_period.sql");
 
 const V4_TABLES: [&str; 24] = [
     "app_users",
@@ -156,6 +164,12 @@ const V6_TABLES: [&str; 38] = [
     "sync_seen_ops",
     "sync_state",
 ];
+
+/// Exact table set owned by schema version 7. Version 7 only adds nullable
+/// columns and an index to `sale_documents`, so the sorted table-name
+/// fingerprint is identical to version 6; the distinction is carried by the
+/// `user_version` stamp (and a column-presence guard for an unstamped file).
+const V7_TABLES: [&str; 38] = V6_TABLES;
 
 const SEQUENCE_COUNTER_NAME: &str = "purchase_operation";
 /// Marker stored on each serialized pending operation body.
@@ -2113,69 +2127,69 @@ impl LocalStore {
         }
         Ok(changes)
     }
-/// Rename an item master in place, keeping its id, barcode, group and recorded
-/// history. Historical purchase lines keep their stored name snapshots; only
-/// the catalog row and future suggestions show the new name. Fails when the
-/// item does not exist or another catalog item already uses the new name.
-///
-/// Placed inside the [`LocalStore`] impl: this is a plain command, not part of
-/// the completion transaction.
-pub fn rename_purchase_item(
-    &mut self,
-    item_id: Uuid,
-    new_name: &str,
-    actor: AuditActor,
-) -> Result<(), StorageError> {
-    let name = new_name.trim();
-    if name.is_empty() {
-        return Err(StorageError::InvalidInput("item name cannot be empty"));
-    }
-    let now = now_ms();
-    let transaction = self.connection.transaction()?;
-    let revision: i64 = transaction
-        .query_row(
-            "SELECT revision FROM items WHERE id = ?1",
-            [item_id.to_string()],
-            |row| row.get(0),
-        )
-        .optional()?
-        .ok_or(StorageError::ItemNotFound)?;
-    let name_conflict: Option<String> = transaction
-        .query_row(
-            "SELECT id FROM items WHERE name = ?1 COLLATE NOCASE AND id <> ?2 LIMIT 1",
-            params![name, item_id.to_string()],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if name_conflict.is_some() {
-        return Err(StorageError::InvalidInput(
-            "another catalog item already uses this name",
-        ));
-    }
-    transaction.execute(
-        "UPDATE items SET name = ?2, revision = revision + 1, updated_at_ms = ?3,
+    /// Rename an item master in place, keeping its id, barcode, group and recorded
+    /// history. Historical purchase lines keep their stored name snapshots; only
+    /// the catalog row and future suggestions show the new name. Fails when the
+    /// item does not exist or another catalog item already uses the new name.
+    ///
+    /// Placed inside the [`LocalStore`] impl: this is a plain command, not part of
+    /// the completion transaction.
+    pub fn rename_purchase_item(
+        &mut self,
+        item_id: Uuid,
+        new_name: &str,
+        actor: AuditActor,
+    ) -> Result<(), StorageError> {
+        let name = new_name.trim();
+        if name.is_empty() {
+            return Err(StorageError::InvalidInput("item name cannot be empty"));
+        }
+        let now = now_ms();
+        let transaction = self.connection.transaction()?;
+        let revision: i64 = transaction
+            .query_row(
+                "SELECT revision FROM items WHERE id = ?1",
+                [item_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(StorageError::ItemNotFound)?;
+        let name_conflict: Option<String> = transaction
+            .query_row(
+                "SELECT id FROM items WHERE name = ?1 COLLATE NOCASE AND id <> ?2 LIMIT 1",
+                params![name, item_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if name_conflict.is_some() {
+            return Err(StorageError::InvalidInput(
+                "another catalog item already uses this name",
+            ));
+        }
+        transaction.execute(
+            "UPDATE items SET name = ?2, revision = revision + 1, updated_at_ms = ?3,
             updated_by_user_id = ?4
          WHERE id = ?1",
-        params![
-            item_id.to_string(),
-            name,
+            params![
+                item_id.to_string(),
+                name,
+                now,
+                actor.user_id.map(|value| value.to_string()),
+            ],
+        )?;
+        record_event(
+            &transaction,
+            "item",
+            item_id,
+            "renamed",
+            revision + 1,
+            &format!("item renamed to {name} (was revision {revision})"),
             now,
-            actor.user_id.map(|value| value.to_string()),
-        ],
-    )?;
-    record_event(
-        &transaction,
-        "item",
-        item_id,
-        "renamed",
-        revision + 1,
-        &format!("item renamed to {name} (was revision {revision})"),
-        now,
-        actor,
-    )?;
-    transaction.commit()?;
-    Ok(())
-}
+            actor,
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2204,7 +2218,12 @@ fn resolve_schema_version(stamped_version: i64, tables: &[String]) -> Result<i64
         } else if is_schema(tables, &V5_TABLES) {
             return Ok(5);
         } else if is_schema(tables, &V6_TABLES) {
+            // Version 7 adds only columns/indexes, so an unstamped file with
+            // this table fingerprint is treated as v6 and the v7 step (guarded
+            // by a column-existence check) brings it forward safely.
             return Ok(6);
+        } else if is_schema(tables, &V7_TABLES) {
+            return Ok(7);
         } else {
             return Err(StorageError::ForeignDatabase);
         }
@@ -2222,6 +2241,7 @@ fn resolve_schema_version(stamped_version: i64, tables: &[String]) -> Result<i64
         4 => contains_schema(tables, &V4_TABLES),
         5 => contains_schema(tables, &V5_TABLES),
         6 => contains_schema(tables, &V6_TABLES),
+        7 => contains_schema(tables, &V7_TABLES),
         _ => false,
     };
     if !has_core {
@@ -2234,7 +2254,7 @@ fn resolve_schema_version(stamped_version: i64, tables: &[String]) -> Result<i64
 ///
 /// The active database file keeps its static name; the pre-migration copy is
 /// named with the release version performing the upgrade (for example
-/// `inventory.backup-v1.0.1.sqlite3`), so every schema migration has an
+/// `inventory.backup-v1.0.2.sqlite3`), so every schema migration has an
 /// exact pre-migration snapshot and no schema change can ever lose data. When
 /// the snapshot cannot be written, opening is refused: an un-backup-able
 /// migration must not run.
@@ -2242,8 +2262,7 @@ fn backup_database_before_migration(
     path: &Path,
     connection: &Connection,
 ) -> Result<(), StorageError> {
-    let stamped_version: i64 =
-        connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let stamped_version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     let tables = user_tables(connection)?;
     let version = match resolve_schema_version(stamped_version, &tables) {
         Ok(version) => version,
@@ -2273,8 +2292,9 @@ fn backup_database_before_migration(
         // Never overwrite an earlier snapshot: repeated migrations of the same
         // file (or retried launches) each keep their own copy.
         copy_index += 1;
-        backup_path =
-            path.with_file_name(format!("{stem}.backup-v{app_version}.{copy_index}.{extension}"));
+        backup_path = path.with_file_name(format!(
+            "{stem}.backup-v{app_version}.{copy_index}.{extension}"
+        ));
     }
 
     let backup_target = backup_path.to_string_lossy().replace('\'', "''");
@@ -2325,9 +2345,67 @@ fn migrate(connection: &mut Connection) -> Result<(), StorageError> {
     if version < 6 {
         transaction.execute_batch(V6_SCHEMA)?;
     }
+    if version < 7 {
+        // Version 7 is column-additive. Guard on the column so an unstamped
+        // file that already carries the v7 columns (indistinguishable from v6
+        // by table fingerprint alone) is not altered twice.
+        let has_fiscal_year: bool = transaction.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('sale_documents')
+             WHERE name = 'fiscal_year_start'",
+            [],
+            |row| Ok(row.get::<_, i64>(0)? > 0),
+        )?;
+        if !has_fiscal_year {
+            transaction.execute_batch(V7_SCHEMA)?;
+        }
+        // Backfill existing rows from the stored bill-date text so completed
+        // sales are period-filterable immediately after the upgrade. Blank or
+        // unparseable dates stay NULL and remain visible without a period
+        // filter.
+        backfill_sale_periods(&transaction)?;
+    }
     transaction.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
 
     transaction.commit()?;
+    Ok(())
+}
+
+/// Populate `sale_documents.fiscal_year_start`/`fiscal_quarter` from the stored
+/// bill-date text during the v7 migration.
+///
+/// Derivation goes through the same day-first parser the entry fields use, so
+/// canonical `dd/mm/yyyy` and legacy ISO `yyyy-mm-dd` both work. Rows whose
+/// bill date is blank or unrecognised keep NULL columns; they remain visible in
+/// history whenever no fiscal period filter is applied. The update runs inside
+/// the migration transaction, so a failed upgrade leaves the old database
+/// unchanged.
+fn backfill_sale_periods(connection: &Connection) -> Result<(), StorageError> {
+    let updates = {
+        let mut statement = connection.prepare(
+            "SELECT id, bill_date FROM sale_documents
+             WHERE fiscal_year_start IS NULL OR fiscal_quarter IS NULL",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut updates = Vec::new();
+        for row in rows {
+            let (id, bill_date) = row?;
+            if let Ok(date) = purchase_date::parse_day_first(&bill_date) {
+                let period = crate::sale_number::fiscal_period(date);
+                updates.push((id, period));
+            }
+        }
+        updates
+    };
+    for (id, period) in updates {
+        connection.execute(
+            "UPDATE sale_documents
+             SET fiscal_year_start = ?2, fiscal_quarter = ?3
+             WHERE id = ?1",
+            params![id, i64::from(period.start_year), i64::from(period.quarter)],
+        )?;
+    }
     Ok(())
 }
 
@@ -2830,7 +2908,6 @@ fn ensure_group(
     Ok(Some(id))
 }
 
-
 fn record_event(
     transaction: &Transaction<'_>,
     entity_type: &str,
@@ -2900,8 +2977,8 @@ fn restrict_inventory_permissions(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::{
-        AuditActor, INITIAL_SCHEMA, ItemSelection, LocalStore, NewItem, StorageError, V2_SCHEMA,
-        V3_SCHEMA, V4_SCHEMA, V5_SCHEMA,
+        AuditActor, CreatePurchaseItemOnAdd, INITIAL_SCHEMA, ItemSelection, LocalStore, NewItem,
+        StorageError, V2_SCHEMA, V3_SCHEMA, V4_SCHEMA, V5_SCHEMA, V6_SCHEMA,
     };
     use crate::purchase_document::{
         PurchaseAttribution, SavePurchaseCapture, capture_from_ui_snapshot,
@@ -2967,7 +3044,7 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 6);
+        assert_eq!(store.schema_version().unwrap(), 7);
         assert_eq!(status, "draft");
         assert_eq!(line_count, 1);
         assert_eq!(event_count, 2);
@@ -3254,9 +3331,9 @@ mod tests {
     }
 
     #[test]
-    fn fresh_database_migrates_to_version_six_with_sale_tables() {
+    fn fresh_database_migrates_to_version_seven_with_sale_tables() {
         let store = LocalStore::in_memory().expect("database should initialize");
-        assert_eq!(store.schema_version().unwrap(), 6);
+        assert_eq!(store.schema_version().unwrap(), 7);
         assert_eq!(store.integrity_check().unwrap(), "ok");
 
         let sale_tables: i64 = store
@@ -3274,6 +3351,18 @@ mod tests {
             )
             .unwrap();
         assert_eq!(sale_tables, 11);
+
+        // Version 7 adds the nullable fiscal period columns to sale documents.
+        let fiscal_columns: i64 = store
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('sale_documents')
+                 WHERE name IN ('fiscal_year_start', 'fiscal_quarter')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(fiscal_columns, 2);
 
         // Sales never compute GST: no register table exists.
         let gst_register: i64 = store
@@ -3300,7 +3389,7 @@ mod tests {
     }
 
     #[test]
-    fn version_five_database_migrates_to_six_preserving_purchase_rows() {
+    fn version_five_database_migrates_to_seven_preserving_purchase_rows() {
         let database = MigrationDb::new("v5-migration");
         let party_id = Uuid::new_v4();
         let document_id = Uuid::new_v4();
@@ -3335,7 +3424,7 @@ mod tests {
         }
 
         let store = LocalStore::open(database.path()).expect("v5 database should migrate");
-        assert_eq!(store.schema_version().unwrap(), 6);
+        assert_eq!(store.schema_version().unwrap(), 7);
         assert_eq!(store.integrity_check().unwrap(), "ok");
 
         // The pre-migration versioned snapshot exists and still carries the
@@ -3395,17 +3484,70 @@ mod tests {
     }
 
     #[test]
-    fn stamped_version_six_database_is_recognized_as_ours() {
-        let database = MigrationDb::new("v6-reopen");
+    fn version_six_database_migrates_to_seven_and_backfills_sale_periods() {
+        let database = MigrationDb::new("v6-to-v7");
+        let dated = Uuid::new_v4();
+        let blank = Uuid::new_v4();
         {
-            let store = LocalStore::open(database.path()).unwrap();
-            assert_eq!(store.schema_version().unwrap(), 6);
+            let raw = database.raw();
+            raw.execute_batch(INITIAL_SCHEMA).unwrap();
+            raw.execute_batch(V2_SCHEMA).unwrap();
+            raw.execute_batch(V3_SCHEMA).unwrap();
+            raw.execute_batch(V4_SCHEMA).unwrap();
+            raw.execute_batch(V5_SCHEMA).unwrap();
+            raw.execute_batch(V6_SCHEMA).unwrap();
+            raw.execute_batch("PRAGMA user_version = 6;").unwrap();
+            raw.execute(
+                "INSERT INTO sale_documents
+                    (id, sale_number, bill_date, payment_mode, current_revision,
+                     created_at_ms, updated_at_ms)
+                 VALUES (?1, 'JBH/25-26/00001', '15/05/2025', 'cash', 1, 1, 1)",
+                params![dated.to_string()],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO sale_documents
+                    (id, sale_number, bill_date, payment_mode, current_revision,
+                     created_at_ms, updated_at_ms)
+                 VALUES (?1, '', '', 'cash', 1, 1, 1)",
+                params![blank.to_string()],
+            )
+            .unwrap();
         }
 
-        // Reopening the stamped-v6 database recognizes it as ours without a
-        // migration pass and never writes a pre-migration snapshot.
-        let store = LocalStore::open(database.path()).expect("stamped v6 database reopens");
-        assert_eq!(store.schema_version().unwrap(), 6);
+        let store = LocalStore::open(database.path()).expect("v6 database should migrate");
+        assert_eq!(store.schema_version().unwrap(), 7);
+        assert_eq!(store.integrity_check().unwrap(), "ok");
+
+        let period = |id: Uuid| -> (Option<i64>, Option<i64>) {
+            store
+                .connection
+                .query_row(
+                    "SELECT fiscal_year_start, fiscal_quarter
+                     FROM sale_documents WHERE id = ?1",
+                    [id.to_string()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap()
+        };
+        // The Rust backfill derives the period from the stored bill-date text.
+        assert_eq!(period(dated), (Some(2025), Some(1)));
+        // A blank date stays NULL and the row is preserved, not dropped.
+        assert_eq!(period(blank), (None, None));
+    }
+
+    #[test]
+    fn stamped_current_database_is_recognized_as_ours() {
+        let database = MigrationDb::new("v7-reopen");
+        {
+            let store = LocalStore::open(database.path()).unwrap();
+            assert_eq!(store.schema_version().unwrap(), 7);
+        }
+
+        // Reopening the stamped-current database recognizes it as ours without
+        // a migration pass and never writes a pre-migration snapshot.
+        let store = LocalStore::open(database.path()).expect("stamped database reopens");
+        assert_eq!(store.schema_version().unwrap(), 7);
         assert_eq!(store.integrity_check().unwrap(), "ok");
         let backups = std::fs::read_dir(&database.dir)
             .unwrap()
@@ -3416,5 +3558,42 @@ mod tests {
             backups, 0,
             "an already-current database must not be backed up again"
         );
+    }
+
+    #[test]
+    fn add_item_generates_j_barcode_for_blank_and_preserves_explicit_codes() {
+        let mut store = LocalStore::in_memory().unwrap();
+        let device_id = Uuid::new_v4();
+        store
+            .register_purchase_device(device_id, "Test Counter")
+            .unwrap();
+        let add = |store: &mut LocalStore, name: &str, barcode: Option<&str>| {
+            store
+                .create_purchase_item_on_add(CreatePurchaseItemOnAdd {
+                    command_id: Uuid::new_v4(),
+                    device_id,
+                    name: name.to_owned(),
+                    group_name: None,
+                    barcode: barcode.map(str::to_owned),
+                    hsn_code: None,
+                })
+                .unwrap()
+        };
+
+        // None and blank text both auto-generate a `J` + six-digit code.
+        for blank in [None, Some(""), Some("   ")] {
+            let created = add(&mut store, "Generated", blank);
+            let barcode = created.barcode.expect("a blank barcode is generated");
+            assert!(barcode.starts_with('J'), "{barcode}");
+            assert_eq!(barcode.len(), 7, "{barcode}");
+            assert!(
+                barcode[1..].bytes().all(|byte| byte.is_ascii_digit()),
+                "{barcode}"
+            );
+        }
+
+        // An explicit code (any format) is stored verbatim.
+        let explicit = add(&mut store, "Explicit", Some("MY-CODE-1"));
+        assert_eq!(explicit.barcode.as_deref(), Some("MY-CODE-1"));
     }
 }

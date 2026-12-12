@@ -190,6 +190,26 @@ fn main() {
             None
         }
     };
+    let item_search_local_store = match open_local_store(&database_path) {
+        Ok(store) => Some(store),
+        Err(error) => {
+            logging::warn(format!(
+                "inventory DB could not be opened for the item search page: {error} ({})",
+                database_path.display()
+            ));
+            None
+        }
+    };
+    let ledger_local_store = match open_local_store(&database_path) {
+        Ok(store) => Some(store),
+        Err(error) => {
+            logging::warn(format!(
+                "inventory DB could not be opened for the ledger page: {error} ({})",
+                database_path.display()
+            ));
+            None
+        }
+    };
 
     Application::new().run(move |cx: &mut App| {
         ui::bind_keys(cx);
@@ -220,6 +240,8 @@ fn main() {
                             sale_draft_store,
                             history_local_store,
                             stock_local_store,
+                            item_search_local_store,
+                            ledger_local_store,
                             cx,
                         )
                     })

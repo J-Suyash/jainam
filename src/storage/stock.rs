@@ -1,10 +1,21 @@
 //! Per-item stock read model (`docs/sale-document-contract.md` § Read models,
 //! `docs/sale-rules.md` § Valuation and stock query).
 //!
-//! Pure reads only: quantity comes from `item_stock`, recency from the two
-//! stock-movement fact tables, and valuation rates come ONLY from the frozen
-//! completion snapshot of the current completed purchase revision — never from
-//! a recomputation through today's pricing engine.
+//! Pure reads only: on-hand quantity comes from `item_stock`, purchased/sold
+//! totals and recency come from the two stock-movement fact tables, and
+//! valuation rates come ONLY from the frozen completion snapshot of the current
+//! completed purchase revision — never from a recomputation through today's
+//! pricing engine.
+//!
+//! # Document provenance
+//!
+//! Each row carries the document that posted its **most recent stock movement**
+//! (`last_movement_kind` + `last_movement_document_id`), so the Stock page can
+//! open the underlying purchase or sale without inventing a second rule. Ties
+//! on the recorded revision timestamp prefer the sale document (the outflow
+//! that most recently changed the available quantity), then the lower document
+//! UUID for determinism. An item with no completed movement has no document to
+//! open.
 
 use std::collections::BTreeMap;
 
@@ -23,14 +34,31 @@ pub struct StockRow {
     pub item_name: String,
     /// The item's single catalog barcode (`items.barcode`); `None` when blank.
     pub barcode: Option<String>,
-    /// Current stock quantity as a canonical decimal string.
+    /// Current on-hand stock quantity as a canonical decimal string.
     ///
     /// A missing `item_stock` row reads as `"0"`, not NULL: stock rows are
     /// created by purchase/sale completions, so a missing row means the item
     /// was never touched by a completion and its true quantity is zero. This is
     /// deliberately distinct from valuation, which stays optional — only
     /// prices are unknown, never quantities.
-    pub quantity: String,
+    ///
+    /// The stored quantity is what completed purchase movements added minus
+    /// what completed sale movements removed; `purchased_qty` / `sold_qty`
+    /// report those two sides of the same ledger.
+    pub on_hand_qty: String,
+    /// Net quantity received by completed purchase movements, summed from
+    /// `purchase_stock_movements.quantity_delta` across all revisions.
+    ///
+    /// Re-completing a purchase writes only the difference, so the sum is the
+    /// net purchased quantity after completed edits. Drafts never contribute.
+    pub purchased_qty: String,
+    /// Net quantity sold by completed sale movements, summed from
+    /// `sale_stock_movements.quantity_delta` (stored negative) and reported as
+    /// a positive sold quantity.
+    ///
+    /// Re-completing a sale writes only the difference, so the sum is the net
+    /// sold quantity after completed edits. Drafts never contribute.
+    pub sold_qty: String,
     /// MAX(`saved_at_ms` of the revision that posted each movement) over
     /// `purchase_stock_movements` and `sale_stock_movements`.
     ///
@@ -40,6 +68,11 @@ pub struct StockRow {
     /// when the item has no movement rows (including a stock row seeded
     /// without a completion).
     pub last_movement_at_ms: Option<i64>,
+    /// Kind of document that posted `last_movement_at_ms`, when any movement
+    /// exists. The Stock page opens this document from a row click.
+    pub last_movement_kind: Option<HistoryDocumentKind>,
+    /// That document's id; `None` exactly when `last_movement_kind` is `None`.
+    pub last_movement_document_id: Option<Uuid>,
     /// Quantity × the item's unit net-of-GST rate (`unit_after_discount`),
     /// as a canonical decimal string. `None` for an item never priced by a
     /// completed purchase — the UI renders "—", never zero.
@@ -80,6 +113,12 @@ fn checked_mul(a: Decimal, b: Decimal) -> Result<Decimal, StorageError> {
 fn checked_add(a: Decimal, b: Decimal) -> Result<Decimal, StorageError> {
     a.checked_add(b).ok_or(StorageError::CorruptDocument(
         "stock valuation overflows decimal range",
+    ))
+}
+
+fn checked_sub(a: Decimal, b: Decimal) -> Result<Decimal, StorageError> {
+    a.checked_sub(b).ok_or(StorageError::CorruptDocument(
+        "stock movement total overflows decimal range",
     ))
 }
 
@@ -218,54 +257,158 @@ fn compute_valuations(
     Ok(valuations)
 }
 
-fn movement_times(
+/// Net movement totals plus the most recent movement's document provenance.
+#[derive(Clone, Copy, Debug, Default)]
+struct MovementFacts {
+    /// Running sum of `purchase_stock_movements.quantity_delta` (positive for
+    /// a purchase, possibly negative after a completed edit).
+    purchased: Decimal,
+    /// Running sum of `sale_stock_movements.quantity_delta` (stored negative).
+    sold_delta: Decimal,
+    /// `(saved_at_ms, kind, document_id)` of the most recent movement.
+    last: Option<(i64, HistoryDocumentKind, Uuid)>,
+}
+
+/// Whether `candidate` should replace `current` as an item's last movement.
+///
+/// The recorded revision timestamp decides recency. Exact timestamp ties prefer
+/// the sale document (the outflow the available quantity most recently
+/// reflects), then the lower document UUID so the choice is deterministic.
+fn movement_is_newer(
+    candidate: (i64, HistoryDocumentKind, Uuid),
+    current: (i64, HistoryDocumentKind, Uuid),
+) -> bool {
+    if candidate.0 != current.0 {
+        return candidate.0 > current.0;
+    }
+    if candidate.1 != current.1 {
+        return candidate.1 == HistoryDocumentKind::Sale;
+    }
+    candidate.2 < current.2
+}
+
+fn record_movement(
+    facts: &mut BTreeMap<Uuid, MovementFacts>,
+    item_id: Uuid,
+    candidate: (i64, HistoryDocumentKind, Uuid),
+    delta: Decimal,
+) -> Result<(), StorageError> {
+    let entry = facts.entry(item_id).or_default();
+    match candidate.1 {
+        HistoryDocumentKind::Purchase => entry.purchased = checked_add(entry.purchased, delta)?,
+        HistoryDocumentKind::Sale => entry.sold_delta = checked_add(entry.sold_delta, delta)?,
+    }
+    if entry
+        .last
+        .is_none_or(|current| movement_is_newer(candidate, current))
+    {
+        entry.last = Some(candidate);
+    }
+    Ok(())
+}
+
+/// Sum both movement tables per item and keep the document that posted the
+/// latest movement.
+///
+/// A movement's timestamp is the `saved_at_ms` of the revision that posted it;
+/// completions are the only writers of either movement table. Revisions are
+/// additive, so summing every row gives the net purchased/sold quantity after
+/// completed edits.
+fn movement_facts(
     connection: &Connection,
     only: Option<Uuid>,
-) -> Result<BTreeMap<Uuid, i64>, StorageError> {
-    // A movement's timestamp is the saved_at_ms of the revision that posted
-    // it; completions are the only writers of either movement table.
-    let sql = match only {
+) -> Result<BTreeMap<Uuid, MovementFacts>, StorageError> {
+    let mut facts: BTreeMap<Uuid, MovementFacts> = BTreeMap::new();
+
+    let purchase_sql = match only {
         Some(_) => {
-            "SELECT item_id, MAX(moved_at_ms) FROM (
-                 SELECT pm.item_id AS item_id, pr.saved_at_ms AS moved_at_ms
-                 FROM purchase_stock_movements AS pm
-                 JOIN purchase_document_revisions AS pr
-                      ON pr.document_id = pm.document_id AND pr.revision = pm.revision
-                 UNION ALL
-                 SELECT sm.item_id, sr.saved_at_ms
-                 FROM sale_stock_movements AS sm
-                 JOIN sale_document_revisions AS sr
-                      ON sr.document_id = sm.document_id AND sr.revision = sm.revision
-             ) WHERE item_id = ?1 GROUP BY item_id"
+            "SELECT pm.item_id, pr.saved_at_ms, pm.document_id, pm.quantity_delta
+             FROM purchase_stock_movements AS pm
+             JOIN purchase_document_revisions AS pr
+                  ON pr.document_id = pm.document_id AND pr.revision = pm.revision
+             WHERE pm.item_id = ?1"
         }
         None => {
-            "SELECT item_id, MAX(moved_at_ms) FROM (
-                 SELECT pm.item_id AS item_id, pr.saved_at_ms AS moved_at_ms
-                 FROM purchase_stock_movements AS pm
-                 JOIN purchase_document_revisions AS pr
-                      ON pr.document_id = pm.document_id AND pr.revision = pm.revision
-                 UNION ALL
-                 SELECT sm.item_id, sr.saved_at_ms
-                 FROM sale_stock_movements AS sm
-                 JOIN sale_document_revisions AS sr
-                      ON sr.document_id = sm.document_id AND sr.revision = sm.revision
-             ) GROUP BY item_id"
+            "SELECT pm.item_id, pr.saved_at_ms, pm.document_id, pm.quantity_delta
+             FROM purchase_stock_movements AS pm
+             JOIN purchase_document_revisions AS pr
+                  ON pr.document_id = pm.document_id AND pr.revision = pm.revision"
         }
     };
-    let mut statement = connection.prepare(sql)?;
-    let rows: Vec<(String, i64)> = match only {
+    let mut statement = connection.prepare(purchase_sql)?;
+    let rows: Vec<(String, i64, String, String)> = match only {
         Some(item) => statement
-            .query_map([item.to_string()], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .query_map([item.to_string()], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
             .collect::<Result<Vec<_>, _>>()?,
         None => statement
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
             .collect::<Result<Vec<_>, _>>()?,
     };
-    let mut times = BTreeMap::new();
-    for (item_id, moved_at_ms) in rows {
-        times.insert(uuid_column(&item_id)?, moved_at_ms);
+    for (item_id, saved_at_ms, document_id, delta) in rows {
+        record_movement(
+            &mut facts,
+            uuid_column(&item_id)?,
+            (
+                saved_at_ms,
+                HistoryDocumentKind::Purchase,
+                uuid_column(&document_id)?,
+            ),
+            exact_decimal(
+                &delta,
+                "purchase stock movement quantity is not an exact decimal",
+            )?,
+        )?;
     }
-    Ok(times)
+
+    let sale_sql = match only {
+        Some(_) => {
+            "SELECT sm.item_id, sr.saved_at_ms, sm.document_id, sm.quantity_delta
+             FROM sale_stock_movements AS sm
+             JOIN sale_document_revisions AS sr
+                  ON sr.document_id = sm.document_id AND sr.revision = sm.revision
+             WHERE sm.item_id = ?1"
+        }
+        None => {
+            "SELECT sm.item_id, sr.saved_at_ms, sm.document_id, sm.quantity_delta
+             FROM sale_stock_movements AS sm
+             JOIN sale_document_revisions AS sr
+                  ON sr.document_id = sm.document_id AND sr.revision = sm.revision"
+        }
+    };
+    let mut statement = connection.prepare(sale_sql)?;
+    let rows: Vec<(String, i64, String, String)> = match only {
+        Some(item) => statement
+            .query_map([item.to_string()], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?,
+        None => statement
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?,
+    };
+    for (item_id, saved_at_ms, document_id, delta) in rows {
+        record_movement(
+            &mut facts,
+            uuid_column(&item_id)?,
+            (
+                saved_at_ms,
+                HistoryDocumentKind::Sale,
+                uuid_column(&document_id)?,
+            ),
+            exact_decimal(
+                &delta,
+                "sale stock movement quantity is not an exact decimal",
+            )?,
+        )?;
+    }
+
+    Ok(facts)
 }
 
 fn stock_rows_for(
@@ -314,18 +457,27 @@ fn stock_rows_for(
         }
     }
 
-    let movements = movement_times(connection, only)?;
+    let facts = movement_facts(connection, only)?;
     let valuations = compute_valuations(connection, only)?;
 
     let mut rows = Vec::with_capacity(items.len());
     for (id, name, barcode) in items {
         let item_id = uuid_column(&id)?;
-        let quantity = quantities
+        let on_hand_qty = quantities
             .get(&item_id)
             .cloned()
             .unwrap_or_else(|| "0".to_owned());
-        let quantity_value =
-            exact_decimal(&quantity, "stored stock quantity is not an exact decimal")?;
+        let quantity_value = exact_decimal(
+            &on_hand_qty,
+            "stored stock quantity is not an exact decimal",
+        )?;
+        let movement = facts.get(&item_id);
+        let purchased_qty = canonical(movement.map_or(Decimal::ZERO, |facts| facts.purchased));
+        let sold_qty = canonical(checked_sub(
+            Decimal::ZERO,
+            movement.map_or(Decimal::ZERO, |facts| facts.sold_delta),
+        )?);
+        let last = movement.and_then(|facts| facts.last);
         // Current quantity × the frozen latest-completed-purchase rates. A
         // negative quantity therefore yields a negative valuation; a zero
         // quantity yields an exact "0" (only unpriced items are `None`).
@@ -343,8 +495,12 @@ fn stock_rows_for(
             item_id,
             item_name: name,
             barcode,
-            quantity,
-            last_movement_at_ms: movements.get(&item_id).copied(),
+            on_hand_qty,
+            purchased_qty,
+            sold_qty,
+            last_movement_at_ms: last.map(|(saved_at_ms, _, _)| saved_at_ms),
+            last_movement_kind: last.map(|(_, kind, _)| kind),
+            last_movement_document_id: last.map(|(_, _, document_id)| document_id),
             valuation_net,
             valuation_incl,
             valued_by_document_id,
@@ -358,10 +514,12 @@ impl LocalStore {
     /// Stock rows for every active catalog item, ordered by item name
     /// (NOCASE) then id.
     ///
-    /// Each row carries the current quantity (see [`StockRow::quantity`] for
-    /// the missing-row rule), the last movement timestamp across both movement
-    /// tables, and the dual valuation from the current completed revision of
-    /// the item's latest completed purchase. Valuation reads the frozen
+    /// Each row carries the current on-hand quantity (see
+    /// [`StockRow::on_hand_qty`] for the missing-row rule), the purchased and
+    /// sold movement totals, the last movement's timestamp and document
+    /// (across both movement tables), and the dual valuation from the current
+    /// completed revision of the item's latest completed purchase. Valuation
+    /// reads the frozen
     /// completion snapshot only; a corrupt stored snapshot surfaces as
     /// [`StorageError::Json`] instead of silently misvaluing.
     pub fn stock_rows(&self) -> Result<Vec<StockRow>, StorageError> {
@@ -520,7 +678,7 @@ mod tests {
             .unwrap();
     }
 
-    fn complete_sale(store: &mut LocalStore, item_id: Uuid, quantity: &str, rate: &str) {
+    fn complete_sale(store: &mut LocalStore, item_id: Uuid, quantity: &str, rate: &str) -> Uuid {
         let document_id = Uuid::new_v4();
         let snapshot = json!({
             "customer": {
@@ -562,6 +720,7 @@ mod tests {
                 allow_duplicate_sale_number: true,
             })
             .unwrap();
+        document_id
     }
 
     fn row_for(store: &LocalStore, item_id: Uuid) -> StockRow {
@@ -592,7 +751,11 @@ mod tests {
             rows.iter().map(|row| row.item_id).collect::<Vec<_>>(),
             vec![apple, zebra]
         );
-        assert_eq!(rows[0].quantity, "0");
+        assert_eq!(rows[0].on_hand_qty, "0");
+        assert_eq!(rows[0].purchased_qty, "0");
+        assert_eq!(rows[0].sold_qty, "0");
+        assert_eq!(rows[0].last_movement_kind, None);
+        assert_eq!(rows[0].last_movement_document_id, None);
         assert_eq!(rows[0].barcode, None);
         assert_eq!(rows[0].last_movement_at_ms, None);
         assert_eq!(rows[0].valuation_net, None);
@@ -613,8 +776,8 @@ mod tests {
         let never = insert_item(&store, "Never", None);
         seed_stock(&store, stocked, "7");
 
-        assert_eq!(row_for(&store, stocked).quantity, "7");
-        assert_eq!(row_for(&store, never).quantity, "0");
+        assert_eq!(row_for(&store, stocked).on_hand_qty, "7");
+        assert_eq!(row_for(&store, never).on_hand_qty, "0");
     }
 
     #[test]
@@ -685,7 +848,7 @@ mod tests {
         assert_eq!(row.valuation_incl, Some("1400".to_owned()));
         assert_eq!(row.valued_by_document_id, Some(document_id));
         assert_eq!(row.valued_by_bill_date, Some("01/12/2026".to_owned()));
-        assert_eq!(row.quantity, "10");
+        assert_eq!(row.on_hand_qty, "10");
     }
 
     #[test]
@@ -797,7 +960,7 @@ mod tests {
         assert_eq!(never_row.valuation_incl, None);
         assert_eq!(never_row.valued_by_document_id, None);
         assert_eq!(draft_row.valuation_net, None);
-        assert_eq!(draft_row.quantity, "0", "drafts never touch stock");
+        assert_eq!(draft_row.on_hand_qty, "0", "drafts never touch stock");
     }
 
     #[test]
@@ -815,7 +978,7 @@ mod tests {
         complete_sale(&mut store, item_id, "5", "120");
 
         let row = row_for(&store, item_id);
-        assert_eq!(row.quantity, "-3");
+        assert_eq!(row.on_hand_qty, "-3");
         assert_eq!(row.valuation_net, Some("-300".to_owned()));
         assert_eq!(row.valuation_incl, Some("-300".to_owned()));
     }
@@ -856,5 +1019,148 @@ mod tests {
         let row = row_for(&store, item_id);
         assert_eq!(row.valuation_net, Some("200".to_owned()));
         assert_eq!(row.valuation_incl, Some("200".to_owned()));
+    }
+
+    /// Re-complete an existing sale after loading its current capture and
+    /// changing the first line's quantity (a completed edit).
+    fn re_complete_sale(store: &mut LocalStore, document_id: Uuid, quantity: &str) {
+        let loaded = store.load_sale_document(document_id).unwrap().unwrap();
+        let expected_completed = store
+            .load_sale_completion_state(document_id)
+            .unwrap()
+            .map(|state| state.completed_revision)
+            .unwrap_or(0);
+        let mut capture = loaded.document.capture.clone();
+        capture.lines[0].quantity = quantity.to_owned();
+        store
+            .complete_sale_bill(CompleteSaleBill {
+                command_id: Uuid::new_v4(),
+                document_id,
+                expected_revision: loaded.document.revision,
+                expected_completed_revision: expected_completed,
+                capture,
+                attribution: attribution(),
+                payments: vec![],
+                allow_duplicate_sale_number: true,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn stock_rows_report_purchased_sold_and_on_hand_quantities() {
+        let mut store = LocalStore::in_memory().unwrap();
+        let item_id = insert_item(&store, "Ledger", Some("BC-L"));
+        complete_purchase(
+            &mut store,
+            purchase_request(
+                Uuid::new_v4(),
+                "01/12/2026",
+                &[(item_id, "5", "100", "0", "0")],
+            ),
+        );
+        complete_sale(&mut store, item_id, "2", "120");
+
+        let row = row_for(&store, item_id);
+        assert_eq!(row.purchased_qty, "5");
+        assert_eq!(row.sold_qty, "2");
+        assert_eq!(row.on_hand_qty, "3");
+        // The stored on-hand quantity is the movement ledger's difference.
+        assert_eq!(
+            exact_decimal(&row.purchased_qty, "purchased").unwrap()
+                - exact_decimal(&row.sold_qty, "sold").unwrap(),
+            exact_decimal(&row.on_hand_qty, "on hand").unwrap()
+        );
+
+        // A never-moved item reports zero on both sides, never `None`.
+        let never = insert_item(&store, "Never", None);
+        let never_row = row_for(&store, never);
+        assert_eq!(never_row.purchased_qty, "0");
+        assert_eq!(never_row.sold_qty, "0");
+        assert_eq!(never_row.on_hand_qty, "0");
+    }
+
+    #[test]
+    fn stock_rows_sold_qty_is_net_of_completed_sale_edits() {
+        let mut store = LocalStore::in_memory().unwrap();
+        let item_id = insert_item(&store, "Edited", None);
+        complete_purchase(
+            &mut store,
+            purchase_request(
+                Uuid::new_v4(),
+                "01/12/2026",
+                &[(item_id, "5", "100", "0", "0")],
+            ),
+        );
+        let sale = complete_sale(&mut store, item_id, "3", "120");
+        assert_eq!(row_for(&store, item_id).sold_qty, "3");
+        assert_eq!(row_for(&store, item_id).on_hand_qty, "2");
+
+        // Reducing the sold line writes a positive reversal movement; the sum
+        // of movement deltas must report the net one unit sold.
+        re_complete_sale(&mut store, sale, "1");
+        let row = row_for(&store, item_id);
+        assert_eq!(row.purchased_qty, "5");
+        assert_eq!(row.sold_qty, "1");
+        assert_eq!(row.on_hand_qty, "4");
+    }
+
+    #[test]
+    fn stock_rows_carry_the_document_of_the_latest_stock_movement() {
+        let mut store = LocalStore::in_memory().unwrap();
+        let item_id = insert_item(&store, "Provenance", None);
+        let purchase = complete_purchase(
+            &mut store,
+            purchase_request(
+                Uuid::new_v4(),
+                "01/12/2026",
+                &[(item_id, "2", "100", "0", "0")],
+            ),
+        );
+        let sale = complete_sale(&mut store, item_id, "1", "120");
+
+        store
+            .connection
+            .execute(
+                "UPDATE purchase_document_revisions SET saved_at_ms = 1000
+                 WHERE document_id = ?1",
+                [purchase.to_string()],
+            )
+            .unwrap();
+        store
+            .connection
+            .execute("UPDATE sale_document_revisions SET saved_at_ms = 2000", [])
+            .unwrap();
+        let row = row_for(&store, item_id);
+        assert_eq!(row.last_movement_at_ms, Some(2000));
+        assert_eq!(row.last_movement_kind, Some(HistoryDocumentKind::Sale));
+        assert_eq!(row.last_movement_document_id, Some(sale));
+
+        // The older purchase becomes the latest movement when the sale's
+        // revision timestamp is rewritten behind it.
+        store
+            .connection
+            .execute("UPDATE sale_document_revisions SET saved_at_ms = 500", [])
+            .unwrap();
+        let row = row_for(&store, item_id);
+        assert_eq!(row.last_movement_at_ms, Some(1000));
+        assert_eq!(row.last_movement_kind, Some(HistoryDocumentKind::Purchase));
+        assert_eq!(row.last_movement_document_id, Some(purchase));
+
+        // An exact timestamp tie prefers the sale document, deterministically.
+        store
+            .connection
+            .execute("UPDATE sale_document_revisions SET saved_at_ms = 1000", [])
+            .unwrap();
+        let row = row_for(&store, item_id);
+        assert_eq!(row.last_movement_kind, Some(HistoryDocumentKind::Sale));
+        assert_eq!(row.last_movement_document_id, Some(sale));
+
+        // A seeded stock row without any movement has no document to open.
+        let seeded = insert_item(&store, "Seeded", None);
+        seed_stock(&store, seeded, "4");
+        let row = row_for(&store, seeded);
+        assert_eq!(row.last_movement_at_ms, None);
+        assert_eq!(row.last_movement_kind, None);
+        assert_eq!(row.last_movement_document_id, None);
     }
 }

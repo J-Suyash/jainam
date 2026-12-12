@@ -25,6 +25,11 @@ pub const DANGER: u32 = 0x9A3F32;
 pub const DANGER_SOFT: u32 = 0xF6E4E0;
 pub const WARNING: u32 = 0x8A611B;
 pub const WARNING_SOFT: u32 = 0xF7EED9;
+/// Solid confirmation green used for a successfully saved party button and the
+/// success toast. Distinct from the forest-green [`ACCENT`] so "saved" is
+/// unmistakable, and dark enough for white text.
+pub const SUCCESS: u32 = 0x2E7D32;
+pub const SUCCESS_HOVER: u32 = 0x256B29;
 
 pub const FIELD_BG: u32 = 0xFFFDFA;
 pub const WHITE: u32 = 0xFFFFFF;
@@ -91,6 +96,21 @@ pub fn warning() -> Rgba {
 
 pub fn warning_soft() -> Rgba {
     rgb(WARNING_SOFT)
+}
+
+/// Solid success green for a completed manual party save.
+pub fn success() -> Rgba {
+    rgb(SUCCESS)
+}
+
+/// Slightly darker success green for hover/pressed feedback.
+pub fn success_hover() -> Rgba {
+    rgb(SUCCESS_HOVER)
+}
+
+/// Ink for text drawn on [`success`]: white for contrast.
+pub fn success_ink() -> Rgba {
+    white()
 }
 
 pub fn field_bg() -> Rgba {

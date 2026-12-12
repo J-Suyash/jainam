@@ -1,5 +1,6 @@
 pub mod logging;
 pub mod money;
+pub mod party_save;
 pub mod pricing;
 pub mod printing;
 pub mod purchase_completion;
@@ -8,6 +9,7 @@ pub mod purchase_date;
 pub mod purchase_document;
 pub mod sale_completion;
 pub mod sale_document;
+pub mod sale_number;
 pub mod storage;
 pub mod supplier_validation;
 #[cfg(feature = "sync")]
