@@ -231,55 +231,67 @@ fn main() {
         ));
     }
 
-    Application::new().run(move |cx: &mut App| {
-        ui::bind_keys(cx);
+    Application::new()
+        .with_assets(ui::icons::Icons)
+        .run(move |cx: &mut App| {
+            if let Err(error) = cx.text_system().add_fonts(vec![
+                std::borrow::Cow::Borrowed(include_bytes!(
+                    "../invoice-resources/fonts/FiraSans-Regular.ttf"
+                )),
+                std::borrow::Cow::Borrowed(include_bytes!(
+                    "../invoice-resources/fonts/FiraSans-Bold.ttf"
+                )),
+            ]) {
+                eprintln!("Could not load counter fonts: {error}");
+            }
+            ui::bind_keys(cx);
 
-        let bounds = Bounds::centered(None, size(px(1366.), px(738.)), cx);
-        let window = cx
-            .open_window(
-                WindowOptions {
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("Jainam Book House — Purchase entry".into()),
+            let bounds = Bounds::centered(None, size(px(1366.), px(738.)), cx);
+            let window = cx
+                .open_window(
+                    WindowOptions {
+                        titlebar: Some(TitlebarOptions {
+                            title: Some("Jainam Book House — Purchase entry".into()),
+                            ..Default::default()
+                        }),
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        window_min_size: Some(size(px(1024.), px(650.))),
+                        focus: true,
+                        show: true,
                         ..Default::default()
-                    }),
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(1024.), px(650.))),
-                    focus: true,
-                    show: true,
-                    ..Default::default()
-                },
-                move |_, cx| {
-                    cx.new(move |cx| {
-                        AppShell::new(
-                            build_note.clone(),
-                            database_path.clone(),
-                            local_store,
-                            draft_store,
-                            sale_build_note.clone(),
-                            sale_local_store,
-                            sale_draft_store,
-                            history_local_store,
-                            stock_local_store,
-                            item_search_local_store,
-                            ledger_local_store,
-                            adjustment_lookup_store,
-                            adjustment_draft_store,
-                            adjustment_drafts_status,
-                            cx,
-                        )
-                    })
-                },
-            )
-            .expect("failed to open the Jainam inventory window");
+                    },
+                    move |_, cx| {
+                        cx.new(move |cx| {
+                            AppShell::new(
+                                build_note.clone(),
+                                database_path.clone(),
+                                local_store,
+                                draft_store,
+                                sale_build_note.clone(),
+                                sale_local_store,
+                                sale_draft_store,
+                                history_local_store,
+                                stock_local_store,
+                                item_search_local_store,
+                                ledger_local_store,
+                                adjustment_lookup_store,
+                                adjustment_draft_store,
+                                adjustment_drafts_status,
+                                cx,
+                            )
+                        })
+                    },
+                )
+                .expect("failed to open the Jainam inventory window");
 
-        window
-            .update(cx, |shell, window, cx| {
-                shell.install(cx);
-                shell.focus_initial(window, cx);
-                cx.activate(true);
-            })
-            .expect("failed to install the application shell");
-    });
+            window
+                .update(cx, |shell, window, cx| {
+                    shell.install(cx);
+                    shell.focus_initial(window, cx);
+                    cx.activate(true);
+                })
+                .expect("failed to install the application shell");
+        });
 }
 
 fn run_db_check(database_path: &Path, log_path: Option<&Path>) -> i32 {

@@ -959,17 +959,17 @@ impl Render for TextInput {
             .px_2()
             .rounded_md()
             .border_1()
-            .border_color(if focused {
-                theme::accent()
-            } else {
-                theme::border()
-            })
+            .border_color(gpui::rgb(0xC5D1DD))
             .bg(theme::field_bg())
-            .text_size(px(12.5))
+            .text_size(px(13.))
             .line_height(px(18.))
             .text_color(theme::ink())
             .overflow_hidden()
-            .when(focused, |this| this.shadow_sm())
+            .when(focused, |this| {
+                this.border_2()
+                    .border_color(theme::accent())
+                    .bg(theme::white())
+            })
             .child(
                 div()
                     .h_full()

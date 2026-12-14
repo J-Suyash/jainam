@@ -314,7 +314,7 @@ impl StockView {
             .flex()
             .items_center()
             .justify_between()
-            .h(px(48.))
+            .h(px(54.))
             .px_4()
             .child(
                 div()
@@ -325,7 +325,7 @@ impl StockView {
                         div()
                             .text_size(px(22.))
                             .font_weight(FontWeight::BOLD)
-                            .child("Stock"),
+                            .child("Stock overview"),
                     )
                     .child(chip(
                         "Current quantity · read-only",
@@ -342,7 +342,7 @@ impl StockView {
                         div()
                             .text_size(px(10.5))
                             .text_color(theme::ink_muted())
-                            .child(format!("{} active item(s)", self.rows.len())),
+                            .child(format!("Active items: {}", self.rows.len())),
                     )
                     .child(action_button("Refresh", true, StockAction::Refresh, cx)),
             )
@@ -429,39 +429,55 @@ impl StockView {
 
     fn render_summary(&self) -> Div {
         let (net, incl, priced, unreadable) = self.visible_totals();
-        let mut line = format!(
-            "Showing {} of {} active item(s) · {} valued at a completed purchase",
-            self.visible.len(),
-            self.rows.len(),
-            priced
-        );
-        if unreadable {
-            line.push_str(
-                " · stock value totals withheld: a stored valuation is not an exact decimal",
-            );
-        } else if priced == 0 {
-            line.push_str(
-                " · stock value — (no visible item has been priced by a completed purchase)",
-            );
-        } else {
-            match (net, incl) {
-                (Some(net), Some(incl)) => line.push_str(&format!(
-                    " · stock value net of GST {} · including GST {}",
-                    pricing::currency(net),
-                    pricing::currency(incl)
-                )),
-                _ => line.push_str(
-                    " · stock value totals withheld: valuation sum exceeded the decimal range",
-                ),
-            }
-        }
+        let (net, incl, warning) = match (net, incl) {
+            _ if unreadable => (
+                None,
+                None,
+                Some("Totals unavailable: a stored valuation is not an exact decimal."),
+            ),
+            _ if priced == 0 => (None, None, None),
+            (Some(net), Some(incl)) => (Some(net), Some(incl), None),
+            _ => (
+                None,
+                None,
+                Some("Totals unavailable: valuation exceeds the decimal range."),
+            ),
+        };
+        let amount =
+            |value: Option<Decimal>| value.map(pricing::currency).unwrap_or_else(|| "—".into());
+        let metric = |name: &'static str, value: String| {
+            super::counter::panel()
+                .flex_1()
+                .gap_1()
+                .child(div().text_color(theme::ink_muted()).child(name))
+                .child(
+                    div()
+                        .text_size(px(18.))
+                        .font_weight(FontWeight::BOLD)
+                        .child(value),
+                )
+        };
         div()
             .flex_none()
-            .px_4()
-            .py_1()
-            .text_size(px(10.5))
-            .text_color(theme::ink_soft())
-            .child(line)
+            .flex()
+            .flex_col()
+            .p_3()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .child(metric(
+                        "Visible items",
+                        format!("{} of {}", self.visible.len(), self.rows.len()),
+                    ))
+                    .child(metric("Valued from purchases", priced.to_string()))
+                    .child(metric("Stock value · net of GST", amount(net)))
+                    .child(
+                        metric("Stock value · incl. GST", amount(incl)).text_color(theme::accent()),
+                    ),
+            )
+            .children(warning.map(|message| div().text_color(theme::warning()).child(message)))
     }
 
     fn render_table_header(&self) -> Div {
@@ -501,10 +517,16 @@ impl StockView {
                 div()
                     .px_4()
                     .py_4()
-                    .text_size(px(10.5))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .h(px(120.))
+                    .child(super::icons::icon("stock", 24., theme::ink_muted()))
+                    .text_size(px(13.))
                     .text_color(theme::ink_muted())
                     .child(if self.rows.is_empty() {
-                        "No active catalog item exists yet. Completing a purchase or sale creates stock rows."
+                        "Complete a purchase or sale to see stock here."
                     } else {
                         "No active item matches this name/barcode filter."
                     }),

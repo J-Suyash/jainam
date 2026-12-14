@@ -1,6 +1,8 @@
 pub mod bill_actions;
+mod counter;
 pub mod credit_notes;
 pub mod history_view;
+pub mod icons;
 pub mod item_search;
 pub mod ledger_view;
 pub mod purchase_entry;

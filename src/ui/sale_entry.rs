@@ -4261,15 +4261,6 @@ fn is_positive_decimal(value: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn section_title(text: impl Into<SharedString>) -> Div {
-    let text: SharedString = text.into();
-    div()
-        .text_size(px(12.5))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(theme::ink())
-        .child(text)
-}
-
 fn field_label(text: &'static str) -> Div {
     div()
         .text_size(px(10.5))
@@ -4329,51 +4320,7 @@ fn derived_note(label: &'static str, value: impl Into<SharedString>) -> Div {
         .child(chip(value, theme::accent(), theme::accent_soft()))
 }
 
-fn summary_row(label: &'static str, value: impl Into<SharedString>) -> Div {
-    let value: SharedString = value.into();
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .child(
-            div()
-                .text_size(px(10.5))
-                .text_color(theme::ink_muted())
-                .child(label),
-        )
-        .child(
-            div()
-                .text_size(px(10.5))
-                .text_color(theme::warning())
-                .child(value),
-        )
-}
-
-fn summary_row_strong(label: &'static str, value: impl Into<SharedString>) -> Div {
-    let value: SharedString = value.into();
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .child(
-            div()
-                .text_size(px(12.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme::ink())
-                .child(label),
-        )
-        .child(
-            div()
-                .text_size(px(12.))
-                .font_weight(FontWeight::BOLD)
-                .text_color(theme::warning())
-                .child(value),
-        )
-}
+use super::counter::summary_row;
 
 fn table_cell(text: impl Into<SharedString>, width: f32, ellipsis: bool) -> Div {
     let text = text.into();

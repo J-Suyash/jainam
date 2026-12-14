@@ -35,6 +35,7 @@ use uuid::Uuid;
 
 use super::credit_notes::CreditNotesView;
 use super::history_view::HistoryView;
+use super::icons::icon;
 use super::item_search::ItemSearchView;
 use super::ledger_view::LedgerView;
 use super::purchase_entry::PurchaseEntryView;
@@ -42,6 +43,7 @@ use super::return_entry::{DraftKind, LookupReader, ReturnEntryView};
 use super::sale_entry::SaleEntryView;
 use super::stock_view::StockView;
 use super::theme;
+use gpui::rgb;
 
 /// The retained top-level pages of the book, in tab-strip order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,19 +64,19 @@ impl ShellPage {
     const ALL: [ShellPage; 9] = [
         ShellPage::PurchaseEntry,
         ShellPage::SaleEntry,
+        ShellPage::Stock,
+        ShellPage::ItemSearch,
+        ShellPage::History,
+        ShellPage::Ledger,
         ShellPage::PurchaseReturn,
         ShellPage::SalesReturn,
         ShellPage::CreditNotes,
-        ShellPage::History,
-        ShellPage::Ledger,
-        ShellPage::Stock,
-        ShellPage::ItemSearch,
     ];
 
     fn label(self) -> &'static str {
         match self {
-            Self::PurchaseEntry => "Purchase entry",
-            Self::SaleEntry => "Sale entry",
+            Self::PurchaseEntry => "Purchases",
+            Self::SaleEntry => "Sales POS",
             Self::PurchaseReturn => "Purchase / debit return",
             Self::SalesReturn => "Sales / credit return",
             Self::CreditNotes => "Credit notes",
@@ -82,6 +84,20 @@ impl ShellPage {
             Self::Ledger => "Ledger",
             Self::Stock => "Stock",
             Self::ItemSearch => "Item search",
+        }
+    }
+
+    fn symbol(self) -> &'static str {
+        match self {
+            Self::PurchaseEntry => "purchase",
+            Self::SaleEntry => "sale",
+            Self::Stock => "stock",
+            Self::ItemSearch => "search",
+            Self::Ledger => "ledger",
+            Self::History => "history",
+            Self::PurchaseReturn => "send",
+            Self::SalesReturn => "return",
+            Self::CreditNotes => "credit",
         }
     }
 
@@ -105,8 +121,12 @@ impl ShellPage {
         match self {
             Self::PurchaseEntry => "Jainam Book House — Purchase entry",
             Self::SaleEntry => "Jainam Book House — Sale entry",
-            Self::PurchaseReturn => "Jainam Book House — Purchase return / supplier debit return (draft)",
-            Self::SalesReturn => "Jainam Book House — Sales return / customer credit return (draft)",
+            Self::PurchaseReturn => {
+                "Jainam Book House — Purchase return / supplier debit return (draft)"
+            }
+            Self::SalesReturn => {
+                "Jainam Book House — Sales return / customer credit return (draft)"
+            }
             Self::CreditNotes => "Jainam Book House — Credit notes (draft only)",
             Self::History => "Jainam Book House — History",
             Self::Ledger => "Jainam Book House — Ledger",
@@ -528,23 +548,44 @@ impl AppShell {
     /// Mouse-only page tabs: no focus stops and no key bindings, so the strip
     /// can never take focus from a purchase field or shadow the bill-entry key
     /// map. The ☰ pin toggle shares the same rules and sits at the right edge.
-    fn render_tab_strip(&self, cx: &mut Context<Self>) -> Div {
+    fn render_tab_strip(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let compact = window.viewport_size().width < px(1260.);
         let active = self.active_page;
         let mut tabs = div().flex().flex_row().items_center().gap_1();
         for page in ShellPage::ALL {
-            tabs = tabs.child(self.render_tab(page, page == active, cx));
+            tabs = tabs.child(self.render_tab(page, page == active, compact, cx));
         }
         div()
             .flex_none()
-            .h(px(34.))
+            .h(px(52.))
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
-            .px_2()
-            .bg(theme::sidebar())
-            .border_b_1()
-            .border_color(theme::border())
+            .px_3()
+            .gap_3()
+            .bg(rgb(theme::NAV))
+            .child(self.render_pin_toggle(cx))
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .pr_3()
+                    .border_r_1()
+                    .border_color(rgb(theme::NAV_HOVER))
+                    .child(icon("book", 25., rgb(theme::MINT)))
+                    .when(!compact, |brand| {
+                        brand.child(
+                            div()
+                                .text_size(px(15.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme::white())
+                                .child("Jainam Book House"),
+                        )
+                    }),
+            )
             .child(
                 div()
                     .id("shell-page-tabs-scroll")
@@ -553,48 +594,49 @@ impl AppShell {
                     .overflow_x_scroll()
                     .child(tabs),
             )
-            .child(self.render_pin_toggle(cx))
     }
 
-    fn render_tab(&self, page: ShellPage, active: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn render_tab(
+        &self,
+        page: ShellPage,
+        active: bool,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let color = if active {
+            theme::ink()
+        } else {
+            rgb(theme::NAV_INK)
+        };
         div()
             .id(SharedString::from(page.element_id()))
             .flex_none()
             .whitespace_nowrap()
-            .mt_1()
-            .mb(px(2.))
+            .h(px(32.))
+            .gap_1()
             .flex()
             .items_center()
-            .px_3()
+            .px_2()
             .rounded_md()
-            .border_1()
-            .border_color(if active {
-                theme::border()
-            } else {
-                theme::sidebar()
-            })
-            .bg(if active {
-                theme::panel()
-            } else {
-                theme::sidebar()
-            })
-            .text_size(px(12.))
+            .bg(rgb(if active { theme::MINT } else { theme::NAV }))
+            .text_size(px(13.))
             .font_weight(if active {
                 FontWeight::SEMIBOLD
             } else {
                 FontWeight::MEDIUM
             })
-            .text_color(if active {
-                theme::accent()
-            } else {
-                theme::ink_soft()
-            })
+            .text_color(color)
             .cursor_pointer()
-            .hover(|this| this.bg(theme::panel()))
+            .when(!active, |this| this.hover(|s| s.bg(rgb(theme::NAV_HOVER))))
             .on_click(cx.listener(move |shell, _: &ClickEvent, window, cx| {
                 shell.activate_page(page, window, cx);
             }))
-            .child(page.label())
+            .child(icon(page.symbol(), 16., color))
+            .child(match page {
+                ShellPage::PurchaseReturn if compact => "Debit return",
+                ShellPage::SalesReturn if compact => "Credit return",
+                _ => page.label(),
+            })
     }
 
     /// Mouse-only ☰ pin toggle. No focus stop and no key binding, matching every
@@ -603,38 +645,21 @@ impl AppShell {
         let pinned = self.sidebar_pinned;
         div()
             .id("shell-sidebar-toggle")
-            .mt_1()
-            .mb(px(2.))
+            .flex_none()
+            .h(px(32.))
             .flex()
             .items_center()
             .px_2()
             .rounded_md()
-            .border_1()
-            .border_color(if pinned {
-                theme::border()
-            } else {
-                theme::sidebar()
-            })
-            .bg(if pinned {
-                theme::panel()
-            } else {
-                theme::sidebar()
-            })
-            .text_size(px(12.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(if pinned {
-                theme::accent()
-            } else {
-                theme::ink_soft()
-            })
+            .when(pinned, |s| s.bg(rgb(theme::NAV_HOVER)))
             .cursor_pointer()
-            .hover(|this| this.bg(theme::panel()))
+            .hover(|s| s.bg(rgb(theme::NAV_HOVER)))
             .on_click(cx.listener(|shell, _: &ClickEvent, _window, cx| {
                 shell.sidebar_pinned = !shell.sidebar_pinned;
                 shell.sidebar_open = shell.sidebar_pinned;
                 cx.notify();
             }))
-            .child("☰")
+            .child(icon("menu", 18., theme::white()))
     }
 
     /// Slide the sidebar out when the cursor reaches the left edge and hide it
@@ -680,7 +705,12 @@ impl AppShell {
         let mut rail = div()
             .id("shell-sidebar")
             .flex_none()
-            .h_full()
+            .absolute()
+            .left_0()
+            .top(px(52.))
+            .bottom_0()
+            .occlude()
+            .overflow_y_scroll()
             .w(px(232.))
             .flex()
             .flex_col()
@@ -724,7 +754,8 @@ impl AppShell {
             .w_full()
             .flex()
             .items_center()
-            .h(px(30.))
+            .h(px(36.))
+            .gap_2()
             .px_3()
             .rounded_md()
             .border_1()
@@ -754,6 +785,7 @@ impl AppShell {
             .on_click(cx.listener(move |shell, _: &ClickEvent, window, cx| {
                 shell.activate_page(page, window, cx);
             }))
+            .child(icon(page.symbol(), 16., theme::accent()))
             .child(page.label())
     }
 
@@ -847,7 +879,7 @@ impl AppShell {
 }
 
 impl Render for AppShell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
             .flex()
@@ -856,7 +888,8 @@ impl Render for AppShell {
             .text_color(theme::ink())
             .text_size(px(12.))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .children(self.render_sidebar(cx))
+            .relative()
+            .font_family("Fira Sans")
             .child(
                 div()
                     .flex_1()
@@ -864,7 +897,7 @@ impl Render for AppShell {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .child(self.render_tab_strip(cx))
+                    .child(self.render_tab_strip(window, cx))
                     .child(
                         div()
                             .flex_1()
@@ -874,6 +907,7 @@ impl Render for AppShell {
                             .child(self.render_active_page()),
                     ),
             )
+            .children(self.render_sidebar(cx))
     }
 }
 

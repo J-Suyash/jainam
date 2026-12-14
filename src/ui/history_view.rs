@@ -952,7 +952,7 @@ impl HistoryView {
             .flex()
             .items_center()
             .justify_between()
-            .h(px(48.))
+            .h(px(54.))
             .px_4()
             .child(
                 div()
@@ -963,7 +963,7 @@ impl HistoryView {
                         div()
                             .text_size(px(22.))
                             .font_weight(FontWeight::BOLD)
-                            .child("History"),
+                            .child("Transaction history"),
                     )
                     .child(chip(
                         "Purchases + sales · newest first · read-only",

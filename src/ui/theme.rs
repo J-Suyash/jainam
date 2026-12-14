@@ -1,25 +1,26 @@
-//! Warm, dense desktop palette for the Jainam purchase-entry page.
-//!
-//! Colours are deliberately muted: warm paper background, dark green-black ink,
-//! and a forest-green accent. No gradients or decorative illustration.
+//! Shared counter palette. Use teal for actions and amber only for attention.
 
 use gpui::{Rgba, rgb, rgba};
 
-pub const APP_BG: u32 = 0xF4F1E8;
-pub const PANEL: u32 = 0xFBF9F4;
-pub const PANEL_ALT: u32 = 0xF0ECE1;
-pub const SIDEBAR: u32 = 0xEBE6D8;
+pub const APP_BG: u32 = 0xEFF3F7;
+pub const PANEL: u32 = 0xFFFFFF;
+pub const PANEL_ALT: u32 = 0xF2F6F9;
+pub const SIDEBAR: u32 = 0xF8FAFC;
+pub const NAV: u32 = 0x14283C;
+pub const NAV_HOVER: u32 = 0x263F55;
+pub const NAV_INK: u32 = 0xC8D7E5;
+pub const MINT: u32 = 0x82E6D4;
 
-pub const INK: u32 = 0x23261F;
-pub const INK_SOFT: u32 = 0x4B5147;
-pub const INK_MUTED: u32 = 0x7C8175;
+pub const INK: u32 = 0x14283C;
+pub const INK_SOFT: u32 = 0x354C62;
+pub const INK_MUTED: u32 = 0x5B7084;
 
-pub const BORDER: u32 = 0xD9D2C3;
+pub const BORDER: u32 = 0xD6E0E9;
 
-pub const ACCENT: u32 = 0x2F5D46;
-pub const ACCENT_HOVER: u32 = 0x3A7056;
-pub const ACCENT_SOFT: u32 = 0xE3EDE6;
-pub const ACCENT_SOFT_2: u32 = 0xD2E3D7;
+pub const ACCENT: u32 = 0x087568;
+pub const ACCENT_HOVER: u32 = 0x075D55;
+pub const ACCENT_SOFT: u32 = 0xE3F6F2;
+pub const ACCENT_SOFT_2: u32 = 0xC2EBE4;
 
 pub const DANGER: u32 = 0x9A3F32;
 pub const DANGER_SOFT: u32 = 0xF6E4E0;
@@ -31,7 +32,7 @@ pub const WARNING_SOFT: u32 = 0xF7EED9;
 pub const SUCCESS: u32 = 0x2E7D32;
 pub const SUCCESS_HOVER: u32 = 0x256B29;
 
-pub const FIELD_BG: u32 = 0xFFFDFA;
+pub const FIELD_BG: u32 = 0xFBFCFE;
 pub const WHITE: u32 = 0xFFFFFF;
 
 pub fn app_bg() -> Rgba {
@@ -122,5 +123,5 @@ pub fn white() -> Rgba {
 }
 
 pub fn selection() -> Rgba {
-    rgba(0x2F5D4633)
+    rgba(0x08756833)
 }

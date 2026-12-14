@@ -34,13 +34,17 @@ impl ReturnEntryView {
                     .border_color(theme::border())
                     .child(
                         div()
-                            .text_size(px(16.))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(22.))
+                            .font_weight(FontWeight::BOLD)
                             .child(self.raw.kind.title()),
                     )
                     .child(
                         div()
                             .mt_1()
+                            .bg(theme::warning_soft())
+                            .rounded_md()
+                            .px_2()
+                            .py_1()
                             .text_size(px(12.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::warning())

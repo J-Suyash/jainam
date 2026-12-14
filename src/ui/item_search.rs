@@ -283,7 +283,7 @@ impl ItemSearchView {
             .flex()
             .items_center()
             .justify_between()
-            .h(px(48.))
+            .h(px(54.))
             .px_4()
             .child(
                 div()
@@ -297,7 +297,7 @@ impl ItemSearchView {
                             .child("Item search"),
                     )
                     .child(chip(
-                        "Catalog · stock & movements · read-only",
+                        "Catalog and stock movements · read-only",
                         theme::accent(),
                         theme::accent_soft(),
                     )),

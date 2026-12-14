@@ -8,6 +8,7 @@
 //! table body, so it stays reachable at every horizontal scroll position.
 
 use super::*;
+use crate::ui::counter::{self, panel};
 use jainam_inventory::supplier_validation::{GstinProgress, gstin_progress, phone_feedback};
 
 impl PurchaseEntryView {
@@ -20,7 +21,6 @@ impl PurchaseEntryView {
                 .min_h_0()
                 .flex()
                 .flex_col()
-                .child(self.workspace_navigation(cx))
                 .children(self.render_local_db_banner(cx))
                 .child(self.render_page_content(window, cx)),
         )
@@ -38,46 +38,37 @@ impl PurchaseEntryView {
     }
 
     fn render_purchases_page(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        div()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
+        let entry = div()
+            .flex_none()
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .id("workspace-content-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .overflow_y_scroll()
-                    .px_3()
-                    .gap_2()
-                    .child(self.workspace_heading(window, cx))
-                    .children(self.render_new_bill_confirm(cx))
-                    .children(self.render_completion_confirm(cx))
-                    .children(self.render_history())
-                    .children(
-                        self.pending_reopen
-                            .as_ref()
-                            .map(|_| self.render_reopen_confirm(cx)),
-                    )
-                    .children(self.show_help.then(|| self.render_help_panel()))
-                    .child(self.workspace_supplier(window, cx))
-                    .children(
-                        self.pending_duplicate_supplier
-                            .is_some()
-                            .then(|| self.render_duplicate_supplier_warning(cx))
-                            .flatten(),
-                    )
-                    .child(self.workspace_editor(window, cx))
-                    .child(self.workspace_table(cx))
-                    .child(self.workspace_totals(cx))
-                    .child(self.workspace_payments(cx)),
+            .gap_2()
+            .children(self.render_new_bill_confirm(cx))
+            .children(self.render_completion_confirm(cx))
+            .children(self.render_history())
+            .children(
+                self.pending_reopen
+                    .as_ref()
+                    .map(|_| self.render_reopen_confirm(cx)),
             )
-            .child(self.workspace_actions(cx))
+            .children(self.show_help.then(|| self.render_help_panel()))
+            .child(self.workspace_supplier(window, cx))
+            .children(
+                self.pending_duplicate_supplier
+                    .is_some()
+                    .then(|| self.render_duplicate_supplier_warning(cx))
+                    .flatten(),
+            )
+            .child(self.workspace_editor(window, cx))
+            .child(self.workspace_table(cx));
+        counter::workspace(
+            window,
+            self.workspace_heading(window, cx),
+            entry,
+            self.workspace_totals(cx),
+            self.workspace_payments(cx),
+            self.workspace_actions(cx),
+        )
     }
 
     fn render_sync_page(&self, cx: &mut Context<Self>) -> Div {
@@ -100,101 +91,53 @@ impl PurchaseEntryView {
             .children(self.render_server_panel(cx))
     }
 
-    /// Top strip for the purchase workspace: the book title, the active page
-    /// label and the History/Keyboard controls. The app-level sidebar and its
-    /// pin toggle now live in the shell (`ui/shell.rs`).
     fn workspace_navigation(&self, cx: &mut Context<Self>) -> Div {
         div()
             .flex()
             .items_center()
-            .justify_between()
-            .h(px(44.))
-            .px_4()
-            .bg(theme::sidebar())
-            .border_b_1()
-            .border_color(theme::border())
+            .gap_2()
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .gap_4()
+                    .flex_col()
+                    .items_end()
+                    .gap_1()
                     .child(
                         div()
-                            .text_size(px(15.))
-                            .font_weight(FontWeight::BOLD)
-                            .child("Jainam Book House"),
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if self.local_store.is_some() {
+                                theme::accent()
+                            } else {
+                                theme::warning()
+                            })
+                            .child(local_inventory_db_label(self.local_store.is_some())),
                     )
                     .child(
                         div()
-                            .text_color(theme::accent())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Purchases"),
+                            .max_w(px(190.))
+                            .truncate()
+                            .text_size(px(9.5))
+                            .text_color(theme::ink_muted())
+                            .child(self.sync_nav_subtitle()),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(self.view_button(
-                        "☰",
-                        if self.sidebar_pinned {
-                            Some("pinned")
-                        } else {
-                            None
-                        },
-                        self.sidebar_toggle_focus.clone(),
-                        ButtonAction::ToggleSidebar,
-                        if self.sidebar_pinned {
-                            ButtonStyle::Active
-                        } else {
-                            ButtonStyle::Secondary
-                        },
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_end()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if self.local_store.is_some() {
-                                        theme::accent()
-                                    } else {
-                                        theme::warning()
-                                    })
-                                    .child(local_inventory_db_label(self.local_store.is_some())),
-                            )
-                            .child(
-                                div()
-                                    .max_w(px(360.))
-                                    .truncate()
-                                    .text_size(px(9.5))
-                                    .text_color(theme::ink_muted())
-                                    .child(self.sync_nav_subtitle()),
-                            ),
-                    )
-                    .child(self.view_button(
-                        "History",
-                        None,
-                        self.history_focus.clone(),
-                        ButtonAction::ToggleHistory,
-                        ButtonStyle::Secondary,
-                        cx,
-                    ))
-                    .child(self.view_button(
-                        "Keyboard",
-                        None,
-                        self.help_focus.clone(),
-                        ButtonAction::ToggleHelp,
-                        ButtonStyle::Secondary,
-                        cx,
-                    )),
-            )
+            .child(self.view_button(
+                "Bill history",
+                None,
+                self.history_focus.clone(),
+                ButtonAction::ToggleHistory,
+                ButtonStyle::Secondary,
+                cx,
+            ))
+            .child(self.view_button(
+                "Keyboard",
+                None,
+                self.help_focus.clone(),
+                ButtonAction::ToggleHelp,
+                ButtonStyle::Secondary,
+                cx,
+            ))
     }
 
     /// Prominent, always-visible explanation when the local inventory database
@@ -304,7 +247,7 @@ impl PurchaseEntryView {
             .flex()
             .items_center()
             .justify_between()
-            .h(px(48.))
+            .h(px(54.))
             .gap_4()
             .child(
                 div()
@@ -329,7 +272,9 @@ impl PurchaseEntryView {
             )
             .child(
                 div()
-                    .w(px(360.))
+                    .flex_1()
+                    .max_w(px(380.))
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .gap_2()
@@ -365,6 +310,7 @@ impl PurchaseEntryView {
                             .child("Ctrl F"),
                     ),
             )
+            .child(self.workspace_navigation(cx))
     }
 
     /// `true` while the saved-bill search popup should be visible: the search
@@ -545,17 +491,11 @@ impl PurchaseEntryView {
                     .pt_2()
                     .child(self.view_button(
                         if catalog_available {
-                            "Save supplier now · optional"
+                            "Save supplier"
                         } else {
                             "Save supplier unavailable"
                         },
-                        Some(if !catalog_available {
-                            "Inventory DB missing"
-                        } else if supplier_name_ready {
-                            "Or save automatically on Complete bill"
-                        } else {
-                            "Enter supplier name"
-                        }),
+                        None,
                         self.supplier_create_focus.clone(),
                         ButtonAction::CreateSupplier,
                         if supplier_saved_now {
@@ -571,14 +511,14 @@ impl PurchaseEntryView {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(9.5))
+                            .text_size(px(11.5))
                             .text_color(if catalog_available {
                                 theme::ink_muted()
                             } else {
                                 theme::warning()
                             })
                             .child(if catalog_available {
-                                "New suppliers are saved automatically on Complete bill. Select a suggestion to reuse an existing supplier."
+                                "Select an existing supplier or enter a new one to save with the bill."
                             } else {
                                 "Supplier catalog unavailable: the inventory database is not open in this session."
                             }),
@@ -666,12 +606,12 @@ impl PurchaseEntryView {
                     .items_center()
                     .justify_between()
                     .mb_2()
-                    .child(section_title(heading))
+                    .child(counter::title("barcode", heading))
                     .child(
                         div()
                             .text_size(px(10.5))
                             .text_color(theme::ink_muted())
-                            .child("Tab to move · scanner Enter moves to item name · Ctrl Enter to add/update"),
+                            .child("Enter: item name     •     Ctrl + Enter: add or update"),
                     ),
             )
             .children(self.render_commit_pause())
@@ -681,11 +621,21 @@ impl PurchaseEntryView {
                     .flex_wrap()
                     .items_end()
                     .gap_2()
-                    .child(compact_field("Barcode / ISBN", self.line_form.barcode.clone())
-                        .w(px(172.))
-                        .relative()
-                        .children(self.line_form.barcode.read(cx).handle().is_focused(window)
-                            .then(||self.render_item_suggestions(cx)).flatten().map(|list|input_dropdown(list,"barcode-popup"))))
+                    .child(
+                        compact_field("Barcode / ISBN", self.line_form.barcode.clone())
+                            .w(px(172.))
+                            .relative()
+                            .children(
+                                self.line_form
+                                    .barcode
+                                    .read(cx)
+                                    .handle()
+                                    .is_focused(window)
+                                    .then(|| self.render_item_suggestions(cx))
+                                    .flatten()
+                                    .map(|list| input_dropdown(list, "barcode-popup")),
+                            ),
+                    )
                     .child(
                         div()
                             .flex()
@@ -702,13 +652,25 @@ impl PurchaseEntryView {
                                 cx,
                             )),
                     )
-                    .children(
-                        (self.item_group == ItemGroup::Custom)
-                            .then(|| compact_field("Group name", self.line_form.custom_group.clone()).w(px(130.))),
+                    .children((self.item_group == ItemGroup::Custom).then(|| {
+                        compact_field("Group name", self.line_form.custom_group.clone()).w(px(130.))
+                    }))
+                    .child(
+                        compact_field("Item name", self.line_form.item_name.clone())
+                            .relative()
+                            .flex_1()
+                            .min_w(px(200.))
+                            .children(
+                                self.line_form
+                                    .item_name
+                                    .read(cx)
+                                    .handle()
+                                    .is_focused(window)
+                                    .then(|| self.render_item_suggestions(cx))
+                                    .flatten()
+                                    .map(|list| input_dropdown(list, "item-popup")),
+                            ),
                     )
-                    .child(compact_field("Item name", self.line_form.item_name.clone()).relative().flex_1().min_w(px(300.))
-                        .children(self.line_form.item_name.read(cx).handle().is_focused(window)
-                            .then(||self.render_item_suggestions(cx)).flatten().map(|list|input_dropdown(list,"item-popup"))))
                     .child(compact_field("HSN · optional", self.line_form.hsn.clone()).w(px(104.)))
                     .child(compact_field("Quantity", self.line_form.qty.clone()).w(px(72.)))
                     .child(compact_field("Stickers", self.line_form.stickers.clone()).w(px(74.))),
@@ -720,13 +682,13 @@ impl PurchaseEntryView {
                     .items_end()
                     .gap_2()
                     .mt_2()
-                    .child(compact_field("Purchase Rate ₹", self.line_form.rate.clone()).w(px(116.)))
+                    .child(compact_field("Cost ₹", self.line_form.rate.clone()).w(px(90.)))
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .w(px(188.))
+                            .w(px(165.))
                             .child(label("Item discount"))
                             .child(
                                 div()
@@ -753,7 +715,7 @@ impl PurchaseEntryView {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .w(px(132.))
+                            .w(px(118.))
                             .child(label("GST type"))
                             .child(self.view_button(
                                 self.tax_mode.label(),
@@ -773,10 +735,10 @@ impl PurchaseEntryView {
                             vec![compact_field("IGST %", self.line_form.igst.clone()).w(px(144.))]
                         }
                     })
-                    .child(compact_field("MRP ₹", self.line_form.mrp.clone()).w(px(100.)))
+                    .child(compact_field("MRP ₹", self.line_form.mrp.clone()).w(px(80.)))
                     .child(
                         compact_field("Selling price ₹", self.line_form.selling_price.clone())
-                            .w(px(112.)),
+                            .w(px(94.)),
                     )
                     .child(
                         div()
@@ -814,18 +776,16 @@ impl PurchaseEntryView {
                                     cx,
                                 )
                             }))
-                            .children(
-                                (editing.is_none() && editor_dirty).then(|| {
-                                    self.view_button(
-                                        "Clear entry",
-                                        None,
-                                        self.clear_entry_focus.clone(),
-                                        ButtonAction::ClearEntry,
-                                        ButtonStyle::Secondary,
-                                        cx,
-                                    )
-                                }),
-                            ),
+                            .children((editing.is_none() && editor_dirty).then(|| {
+                                self.view_button(
+                                    "Clear entry",
+                                    None,
+                                    self.clear_entry_focus.clone(),
+                                    ButtonAction::ClearEntry,
+                                    ButtonStyle::Secondary,
+                                    cx,
+                                )
+                            })),
                     ),
             )
             .children(self.render_duplicate_warning(cx))
@@ -1185,7 +1145,7 @@ impl PurchaseEntryView {
                 div()
                     .text_size(px(10.5))
                     .text_color(theme::ink_muted())
-                    .child("Enter Purchase Rate and quantity to preview unit cost and line total."),
+                    .child("Enter cost and quantity for a price preview."),
             ),
             PreviewAmounts::Invalid(error) => row
                 .child(derived_note("Unit after discount", "—"))
@@ -1220,7 +1180,7 @@ impl PurchaseEntryView {
         const REMOVE_WIDTH: f32 = 38.;
         const SEQ_WIDTH: f32 = 38.;
         const BARCODE_WIDTH: f32 = 145.;
-        const ITEM_WIDTH: f32 = 420.;
+        const ITEM_WIDTH: f32 = 210.;
         const GROUP_WIDTH: f32 = 100.;
         const QTY_WIDTH: f32 = 60.;
         const RATE_WIDTH: f32 = 95.;
@@ -1450,19 +1410,7 @@ impl PurchaseEntryView {
                                 cx,
                             ))
                     }),
-            )
-            .when(self.lines.is_empty(), |this| {
-                this.child(
-                    div()
-                        .h(px(80.))
-                        .w(px(700.))
-                        .flex()
-                        .items_center()
-                        .px_4()
-                        .text_color(theme::ink_muted())
-                        .child("Your bill items will appear here. Enter an item above to begin."),
-                )
-            });
+            );
 
         // The page-level content scroll is the ONLY vertical scroll container
         // in this workspace. The bill table grows with its rows and scrolls
@@ -1486,37 +1434,30 @@ impl PurchaseEntryView {
                     .justify_between()
                     .px_3()
                     .py_2()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(format!("Bill items · {}", self.lines.len())),
-                    )
+                    .child(counter::title(
+                        "bill",
+                        format!("Bill items · {}", self.lines.len()),
+                    ))
                     .child(
                         div()
                             .text_size(px(10.5))
                             .text_color(theme::ink_muted())
-                            .child("Remove stays pinned at left · click a cell to edit that line · newest first on screen, original order for future printing"),
+                            .child("Newest first     •     Click a cell to edit"),
                     ),
             )
             .child(
-                div()
-                    .id("workspace-table-scroll")
-                    .min_w_0()
-                    .child(
+                div().id("workspace-table-scroll").min_w_0().child(
+                    div().flex().items_start().child(remove_rail).child(
                         div()
-                            .flex()
-                            .items_start()
-                            .child(remove_rail)
-                            .child(
-                                div()
-                                    .id("workspace-table-body-scroll")
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_x_scroll()
-                                    .child(body_rows),
-                            ),
+                            .id("workspace-table-body-scroll")
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_x_scroll()
+                            .child(body_rows),
                     ),
+                ),
             )
+            .children(self.lines.is_empty().then(counter::empty_lines))
     }
 
     fn clickable_cell(
@@ -1618,37 +1559,31 @@ impl PurchaseEntryView {
     }
 
     fn workspace_totals(&self, cx: &mut Context<Self>) -> Div {
-        div()
-            .flex()
-            .gap_4()
-            .py_2()
-            .border_t_1()
-            .border_color(theme::border())
+        panel()
+            .gap_2()
+            .child(counter::title("bill", "Bill summary"))
+            .child(self.workspace_summary(cx))
+            .child(div().h(px(1.)).bg(theme::border()))
             .child(
                 div()
-                    .flex_1()
                     .min_w_0()
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(theme::ink_muted())
-                            .child("Bill adjustments · do not alter individual item rates"),
-                    )
+                    .child(counter::title("adjust", "Adjustments"))
                     .child(
                         div()
                             .flex()
-                            .gap_3()
+                            .gap_2()
+                            .flex_wrap()
                             .items_end()
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
                                     .gap_1()
-                                    .w(px(146.))
-                                    .child(label("Bill discount in"))
+                                    .w(px(140.))
+                                    .child(label("Discount type"))
                                     .child(self.view_button(
                                         bill_discount_mode_label(self.bill_discount_mode),
                                         None,
@@ -1660,28 +1595,17 @@ impl PurchaseEntryView {
                             )
                             .child(
                                 compact_field("Bill discount", self.bill_discount_value.clone())
-                                    .w(px(130.)),
+                                    .w(px(140.)),
                             )
                             .child(
                                 compact_field("Freight ₹ · + / −", self.freight.clone())
                                     .w(px(140.)),
                             )
                             .child(
-                                compact_field("Round-off ₹ · auto if blank", self.roundoff.clone())
-                                    .w(px(170.)),
+                                compact_field("Round-off ₹ · auto", self.roundoff.clone())
+                                    .w(px(140.)),
                             ),
                     ),
-            )
-            .child(
-                div()
-                    .w(px(340.))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .px_3()
-                    .border_l_1()
-                    .border_color(theme::border())
-                    .child(self.workspace_summary(cx)),
             )
     }
 
@@ -1691,7 +1615,7 @@ impl PurchaseEntryView {
     fn workspace_summary(&self, cx: &mut Context<Self>) -> Div {
         let container = div().flex().flex_col().gap_1();
         if let Some(prompt) = empty_bill_prompt(self.lines.len()) {
-            return container.child(
+            return container.child(counter::total("Bill payable", "—")).child(
                 div()
                     .text_size(px(10.5))
                     .text_color(theme::ink_muted())
@@ -1736,7 +1660,7 @@ impl PurchaseEntryView {
                 }
                 summary
                     .child(div().h(px(1.)).w_full().bg(theme::border()))
-                    .child(summary_row_strong(
+                    .child(counter::total(
                         if self.frozen_for_current(cx).is_some() {
                             "Bill payable · frozen"
                         } else {
@@ -1766,16 +1690,19 @@ impl PurchaseEntryView {
                 .justify_between()
                 .gap_2()
                 .mb_1()
-                .child(section_title(if completed {
-                    "Recorded payments / Total paid"
-                } else {
-                    "Payments · prepared only"
-                }))
+                .child(counter::title(
+                    "credit",
+                    if completed {
+                        "Recorded payments"
+                    } else {
+                        "Payments"
+                    },
+                ))
                 .child(
                     div()
                         .text_size(px(9.5))
                         .text_color(theme::ink_muted())
-                        .child("Full current set · no money is charged here"),
+                        .child("Record only"),
                 ),
         );
 
@@ -1849,7 +1776,7 @@ impl PurchaseEntryView {
                         )),
                 )
                 .child(compact_field("Amount ₹", payment.amount.clone()).w(px(124.)))
-                .child(compact_field("Reference", payment.reference.clone()).w(px(230.)))
+                .child(compact_field("Reference", payment.reference.clone()).w(px(242.)))
                 .child(self.icon_button(
                     "✕",
                     payment.remove_focus.clone(),
@@ -1867,7 +1794,7 @@ impl PurchaseEntryView {
                     .gap_2()
                     .pt_1()
                     .child(self.view_button(
-                        "Add payment source",
+                        "+ Add payment",
                         None,
                         self.add_payment_focus.clone(),
                         ButtonAction::AddPayment,
@@ -1878,7 +1805,7 @@ impl PurchaseEntryView {
                         div()
                             .text_size(px(9.5))
                             .text_color(theme::ink_muted())
-                            .child("Zero-paid/credit is an empty payment set."),
+                            .child("Split across methods"),
                     ),
             )
             .child(match &validation {
@@ -1914,7 +1841,7 @@ impl PurchaseEntryView {
                             "Completion retry command {} is saved locally. Identical retries cannot duplicate stock or payments.",
                             &pending.command_id.to_string()[..8]
                         ),
-                        None => "Completion stays disabled until the backend completion API is wired. No money has been charged.".to_string(),
+                        None => "Completing a bill records payments locally. No funds are transferred.".to_string(),
                     }),
             );
         panel
@@ -1927,7 +1854,8 @@ impl PurchaseEntryView {
             self.autosave_note.clone()
         };
         div()
-            .h(px(52.))
+            .flex_none()
+            .h(px(60.))
             .flex()
             .items_center()
             .justify_between()
@@ -1965,6 +1893,11 @@ impl PurchaseEntryView {
                 div()
                     .flex()
                     .gap_2()
+                    .children(self.current_payable(cx).map(|amount| {
+                        counter::total("Bill payable", pricing::currency(amount))
+                            .gap_3()
+                            .mr_3()
+                    }))
                     .child(self.view_button(
                         "New bill",
                         None,
@@ -1979,7 +1912,7 @@ impl PurchaseEntryView {
                         } else {
                             "Complete bill"
                         },
-                        Some("Local stock + supplier facts"),
+                        None,
                         self.final_save_focus.clone(),
                         ButtonAction::FinalSave,
                         if self.local_store.is_some()
@@ -2016,17 +1949,6 @@ fn scrollable_table_body_width(total_width: f32, remove_width: f32) -> f32 {
 /// An empty bill has no payable preview; do not show a false ₹0.00 total.
 fn empty_bill_prompt(line_count: usize) -> Option<&'static str> {
     (line_count == 0).then_some("Add at least one item to calculate payable.")
-}
-
-fn panel() -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .p_3()
-        .rounded_md()
-        .bg(theme::panel())
-        .border_1()
-        .border_color(theme::border())
 }
 
 /// The containing field is relative; this popup inherits exactly that field's
@@ -2081,7 +2003,7 @@ fn search_popup(content: Div) -> gpui::Deferred {
 
 fn label(text: &'static str) -> Div {
     div()
-        .text_size(px(10.5))
+        .text_size(px(11.5))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme::ink_soft())
         .child(text)

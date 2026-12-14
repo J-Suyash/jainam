@@ -7,6 +7,7 @@
 //! update is durably staged.
 
 use super::*;
+use crate::ui::counter::{self, panel};
 
 impl SaleEntryView {
     pub(super) fn render_workspace(&self, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -18,108 +19,69 @@ impl SaleEntryView {
                 .min_h_0()
                 .flex()
                 .flex_col()
-                .child(self.workspace_navigation(cx))
                 .children(self.render_local_db_banner(cx))
                 .child(self.render_sale_page(window, cx)),
         )
     }
 
     fn render_sale_page(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        div()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
+        let entry = div()
+            .flex_none()
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .id("sale-workspace-content-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .overflow_y_scroll()
-                    .px_3()
-                    .gap_2()
-                    .child(self.workspace_heading(window, cx))
-                    .children(self.render_new_bill_confirm(cx))
-                    .children(self.render_negative_stock_confirm(cx))
-                    .children(self.render_duplicate_number_confirm(cx))
-                    .children(
-                        self.pending_reopen
-                            .as_ref()
-                            .map(|_| self.render_reopen_confirm(cx)),
-                    )
-                    .children(self.show_help.then(|| self.render_help_panel()))
-                    .child(self.workspace_customer(window, cx))
-                    .children(
-                        self.pending_duplicate_customer
-                            .is_some()
-                            .then(|| self.render_duplicate_customer_warning(cx))
-                            .flatten(),
-                    )
-                    .child(self.workspace_editor(window, cx))
-                    .child(self.workspace_table(cx))
-                    .child(self.workspace_totals(cx))
-                    .child(self.workspace_payments(cx)),
+            .gap_2()
+            .children(self.render_new_bill_confirm(cx))
+            .children(self.render_negative_stock_confirm(cx))
+            .children(self.render_duplicate_number_confirm(cx))
+            .children(
+                self.pending_reopen
+                    .as_ref()
+                    .map(|_| self.render_reopen_confirm(cx)),
             )
-            .child(self.workspace_actions(cx))
+            .children(self.show_help.then(|| self.render_help_panel()))
+            .child(self.workspace_customer(window, cx))
+            .children(
+                self.pending_duplicate_customer
+                    .is_some()
+                    .then(|| self.render_duplicate_customer_warning(cx))
+                    .flatten(),
+            )
+            .child(self.workspace_editor(window, cx))
+            .child(self.workspace_table(cx));
+        counter::workspace(
+            window,
+            self.workspace_heading(window, cx),
+            entry,
+            self.workspace_totals(cx),
+            self.workspace_payments(cx),
+            self.workspace_actions(cx),
+        )
     }
 
     fn workspace_navigation(&self, cx: &mut Context<Self>) -> Div {
         div()
             .flex()
             .items_center()
-            .justify_between()
-            .h(px(44.))
-            .px_4()
-            .bg(theme::sidebar())
-            .border_b_1()
-            .border_color(theme::border())
+            .gap_3()
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_4()
-                    .child(
-                        div()
-                            .text_size(px(15.))
-                            .font_weight(FontWeight::BOLD)
-                            .child("Jainam Book House"),
-                    )
-                    .child(
-                        div()
-                            .text_color(theme::accent())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Sales"),
-                    ),
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if self.local_store.is_some() {
+                        theme::accent()
+                    } else {
+                        theme::warning()
+                    })
+                    .child(local_inventory_db_label(self.local_store.is_some())),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if self.local_store.is_some() {
-                                theme::accent()
-                            } else {
-                                theme::warning()
-                            })
-                            .child(local_inventory_db_label(self.local_store.is_some())),
-                    )
-                    .child(self.view_button(
-                        "Keyboard",
-                        None,
-                        self.help_focus.clone(),
-                        ButtonAction::ToggleHelp,
-                        ButtonStyle::Secondary,
-                        cx,
-                    )),
-            )
+            .child(self.view_button(
+                "Keyboard",
+                None,
+                self.help_focus.clone(),
+                ButtonAction::ToggleHelp,
+                ButtonStyle::Secondary,
+                cx,
+            ))
     }
 
     fn render_local_db_banner(&self, cx: &mut Context<Self>) -> Option<Div> {
@@ -283,7 +245,7 @@ impl SaleEntryView {
             .flex()
             .items_center()
             .justify_between()
-            .h(px(48.))
+            .h(px(54.))
             .gap_4()
             .child(
                 div()
@@ -294,7 +256,7 @@ impl SaleEntryView {
                         div()
                             .text_size(px(22.))
                             .font_weight(FontWeight::BOLD)
-                            .child("Sale entry"),
+                            .child("Point of sale"),
                     )
                     .child(chip(
                         if self.completed_revision.is_some() {
@@ -339,6 +301,7 @@ impl SaleEntryView {
                             .child("Ctrl F"),
                     ),
             )
+            .child(self.workspace_navigation(cx))
     }
 
     pub(super) fn search_popup_visible(&self, window: &Window, cx: &App) -> bool {
@@ -469,17 +432,11 @@ impl SaleEntryView {
                     .pt_2()
                     .child(self.view_button(
                         if catalog_available {
-                            "Save customer now · optional"
+                            "Save customer"
                         } else {
                             "Save customer unavailable"
                         },
-                        Some(if !catalog_available {
-                            "Inventory DB missing"
-                        } else if customer_name_ready {
-                            "Walk-in stays unlinked if skipped"
-                        } else {
-                            "Enter customer name"
-                        }),
+                        None,
                         self.customer_create_focus.clone(),
                         ButtonAction::CreateCustomer,
                         if customer_saved_now {
@@ -495,14 +452,14 @@ impl SaleEntryView {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(9.5))
+                            .text_size(px(11.5))
                             .text_color(if catalog_available {
                                 theme::ink_muted()
                             } else {
                                 theme::warning()
                             })
                             .child(if catalog_available {
-                                "A walk-in records no party. Select a suggestion to reuse a customer, or save a new one here."
+                                "Leave blank for a walk-in sale, select an existing customer or save a new one."
                             } else {
                                 "Customer catalog unavailable: the inventory database is not open in this session."
                             }),
@@ -662,12 +619,12 @@ impl SaleEntryView {
                     .items_center()
                     .justify_between()
                     .mb_2()
-                    .child(section_title(heading))
+                    .child(counter::title("barcode", heading))
                     .child(
                         div()
                             .text_size(px(10.5))
                             .text_color(theme::ink_muted())
-                            .child("Tab to move · scanner Enter moves to item name · Ctrl Enter to add/update"),
+                            .child("Enter: item name     •     Ctrl + Enter: add or update"),
                     ),
             )
             .children(self.render_commit_pause())
@@ -696,7 +653,7 @@ impl SaleEntryView {
                         compact_field("Item name", self.line_form.item_name.clone())
                             .relative()
                             .flex_1()
-                            .min_w(px(320.))
+                            .min_w(px(180.))
                             .children(
                                 self.line_form
                                     .item_name
@@ -717,7 +674,7 @@ impl SaleEntryView {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .w(px(196.))
+                            .w(px(170.))
                             .child(label("Item discount"))
                             .child(
                                 div()
@@ -755,72 +712,62 @@ impl SaleEntryView {
                                     .text_color(theme::ink_muted())
                                     .child("—")
                             } else {
-                                div()
-                                    .h(px(28.))
-                                    .flex()
-                                    .items_center()
-                                    .child(chip(
-                                        self.line_form.mrp.clone(),
-                                        theme::ink_muted(),
-                                        theme::panel_alt(),
-                                    ))
+                                div().h(px(28.)).flex().items_center().child(chip(
+                                    self.line_form.mrp.clone(),
+                                    theme::ink_muted(),
+                                    theme::panel_alt(),
+                                ))
                             }),
-                    )
+                    ),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_end()
-                    .gap_2()
-                    .mt_2()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_end()
-                            .gap_2()
-                            .child(self.view_button(
-                                if editing.is_some() {
-                                    "Update row"
-                                } else {
-                                    "Add item"
-                                },
-                                Some(if commit_available {
-                                    "Ctrl Enter"
-                                } else {
-                                    "Local draft save paused"
-                                }),
-                                self.add_item_focus.clone(),
-                                ButtonAction::AddItem,
-                                if commit_available {
-                                    ButtonStyle::Primary
-                                } else {
-                                    ButtonStyle::Disabled
-                                },
+                div().flex().flex_row().items_end().gap_2().mt_2().child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_end()
+                        .gap_2()
+                        .child(self.view_button(
+                            if editing.is_some() {
+                                "Update row"
+                            } else {
+                                "Add item"
+                            },
+                            Some(if commit_available {
+                                "Ctrl Enter"
+                            } else {
+                                "Local draft save paused"
+                            }),
+                            self.add_item_focus.clone(),
+                            ButtonAction::AddItem,
+                            if commit_available {
+                                ButtonStyle::Primary
+                            } else {
+                                ButtonStyle::Disabled
+                            },
+                            cx,
+                        ))
+                        .children(editing.is_some().then(|| {
+                            self.view_button(
+                                "Cancel edit",
+                                None,
+                                self.cancel_edit_focus.clone(),
+                                ButtonAction::CancelEdit,
+                                ButtonStyle::Secondary,
                                 cx,
-                            ))
-                            .children(editing.is_some().then(|| {
-                                self.view_button(
-                                    "Cancel edit",
-                                    None,
-                                    self.cancel_edit_focus.clone(),
-                                    ButtonAction::CancelEdit,
-                                    ButtonStyle::Secondary,
-                                    cx,
-                                )
-                            }))
-                            .children((editing.is_none() && editor_dirty).then(|| {
-                                self.view_button(
-                                    "Clear entry",
-                                    None,
-                                    self.clear_entry_focus.clone(),
-                                    ButtonAction::ClearEntry,
-                                    ButtonStyle::Secondary,
-                                    cx,
-                                )
-                            })),
-                    ),
+                            )
+                        }))
+                        .children((editing.is_none() && editor_dirty).then(|| {
+                            self.view_button(
+                                "Clear entry",
+                                None,
+                                self.clear_entry_focus.clone(),
+                                ButtonAction::ClearEntry,
+                                ButtonStyle::Secondary,
+                                cx,
+                            )
+                        })),
+                ),
             )
             .child(self.workspace_preview(cx))
     }
@@ -967,7 +914,7 @@ impl SaleEntryView {
         const REMOVE_WIDTH: f32 = 38.;
         const SEQ_WIDTH: f32 = 38.;
         const BARCODE_WIDTH: f32 = 145.;
-        const ITEM_WIDTH: f32 = 420.;
+        const ITEM_WIDTH: f32 = 210.;
         const GROUP_WIDTH: f32 = 100.;
         const QTY_WIDTH: f32 = 60.;
         const RATE_WIDTH: f32 = 95.;
@@ -1139,19 +1086,7 @@ impl SaleEntryView {
                                 cx,
                             ))
                     }),
-            )
-            .when(self.lines.is_empty(), |this| {
-                this.child(
-                    div()
-                        .h(px(80.))
-                        .w(px(700.))
-                        .flex()
-                        .items_center()
-                        .px_4()
-                        .text_color(theme::ink_muted())
-                        .child("Your sale items will appear here. Enter an item above to begin."),
-                )
-            });
+            );
 
         // Mirror the purchase workspace: the page-level content scroll is the
         // ONLY vertical scroll container. The sale table grows with its rows
@@ -1174,37 +1109,30 @@ impl SaleEntryView {
                     .justify_between()
                     .px_3()
                     .py_2()
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(format!("Sale items · {}", self.lines.len())),
-                    )
+                    .child(counter::title(
+                        "bill",
+                        format!("Sale items · {}", self.lines.len()),
+                    ))
                     .child(
                         div()
                             .text_size(px(10.5))
                             .text_color(theme::ink_muted())
-                            .child("Remove stays pinned at left · click a cell to edit that line · newest first on screen"),
+                            .child("Newest first     •     Click a cell to edit"),
                     ),
             )
             .child(
-                div()
-                    .id("sale-workspace-table-scroll")
-                    .min_w_0()
-                    .child(
+                div().id("sale-workspace-table-scroll").min_w_0().child(
+                    div().flex().items_start().child(remove_rail).child(
                         div()
-                            .flex()
-                            .items_start()
-                            .child(remove_rail)
-                            .child(
-                                div()
-                                    .id("sale-workspace-table-body-scroll")
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_x_scroll()
-                                    .child(body_rows),
-                            ),
+                            .id("sale-workspace-table-body-scroll")
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_x_scroll()
+                            .child(body_rows),
                     ),
+                ),
             )
+            .children(self.lines.is_empty().then(counter::empty_lines))
     }
 
     fn clickable_cell(
@@ -1296,37 +1224,31 @@ impl SaleEntryView {
     }
 
     fn workspace_totals(&self, cx: &mut Context<Self>) -> Div {
-        div()
-            .flex()
-            .gap_4()
-            .py_2()
-            .border_t_1()
-            .border_color(theme::border())
+        panel()
+            .gap_2()
+            .child(counter::title("bill", "Sale summary"))
+            .child(self.workspace_summary(cx))
+            .child(div().h(px(1.)).bg(theme::border()))
             .child(
                 div()
-                    .flex_1()
                     .min_w_0()
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(theme::ink_muted())
-                            .child("Bill adjustments · do not alter individual item prices"),
-                    )
+                    .child(counter::title("adjust", "Adjustments"))
                     .child(
                         div()
                             .flex()
-                            .gap_3()
+                            .gap_2()
+                            .flex_wrap()
                             .items_end()
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
                                     .gap_1()
-                                    .w(px(146.))
-                                    .child(label("Bill discount in"))
+                                    .w(px(140.))
+                                    .child(label("Discount type"))
                                     .child(self.view_button(
                                         bill_discount_label(self.bill_discount_mode),
                                         None,
@@ -1338,35 +1260,24 @@ impl SaleEntryView {
                             )
                             .child(
                                 compact_field("Bill discount", self.bill_discount_value.clone())
-                                    .w(px(130.)),
+                                    .w(px(140.)),
                             )
                             .child(
                                 compact_field("Freight ₹ · + / −", self.freight.clone())
                                     .w(px(140.)),
                             )
                             .child(
-                                compact_field("Round-off ₹ · auto if blank", self.roundoff.clone())
-                                    .w(px(170.)),
+                                compact_field("Round-off ₹ · auto", self.roundoff.clone())
+                                    .w(px(140.)),
                             ),
                     ),
-            )
-            .child(
-                div()
-                    .w(px(340.))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .px_3()
-                    .border_l_1()
-                    .border_color(theme::border())
-                    .child(self.workspace_summary(cx)),
             )
     }
 
     fn workspace_summary(&self, cx: &mut Context<Self>) -> Div {
         let container = div().flex().flex_col().gap_1();
         if let Some(prompt) = empty_bill_prompt(self.lines.len()) {
-            return container.child(
+            return container.child(counter::total("Bill total", "—")).child(
                 div()
                     .text_size(px(10.5))
                     .text_color(theme::ink_muted())
@@ -1402,7 +1313,7 @@ impl SaleEntryView {
                 }
                 summary
                     .child(div().h(px(1.)).w_full().bg(theme::border()))
-                    .child(summary_row_strong(
+                    .child(counter::total(
                         if self.frozen_for_current(cx).is_some() {
                             "Bill total · frozen"
                         } else {
@@ -1431,16 +1342,19 @@ impl SaleEntryView {
                 .justify_between()
                 .gap_2()
                 .mb_1()
-                .child(section_title(if completed {
-                    "Recorded payments / Total paid"
-                } else {
-                    "Payments · prepared only"
-                }))
+                .child(counter::title(
+                    "credit",
+                    if completed {
+                        "Recorded payments"
+                    } else {
+                        "Payments"
+                    },
+                ))
                 .child(
                     div()
                         .text_size(px(9.5))
                         .text_color(theme::ink_muted())
-                        .child("Full current set · no money is charged here"),
+                        .child("Record only"),
                 ),
         );
 
@@ -1513,7 +1427,7 @@ impl SaleEntryView {
                         )),
                 )
                 .child(compact_field("Amount ₹", payment.amount.clone()).w(px(124.)))
-                .child(compact_field("Reference", payment.reference.clone()).w(px(230.)))
+                .child(compact_field("Reference", payment.reference.clone()).w(px(242.)))
                 .child(self.icon_button(
                     "✕",
                     payment.remove_focus.clone(),
@@ -1531,7 +1445,7 @@ impl SaleEntryView {
                     .gap_2()
                     .pt_1()
                     .child(self.view_button(
-                        "Add payment source",
+                        "+ Add payment",
                         None,
                         self.add_payment_focus.clone(),
                         ButtonAction::AddPayment,
@@ -1542,7 +1456,7 @@ impl SaleEntryView {
                         div()
                             .text_size(px(9.5))
                             .text_color(theme::ink_muted())
-                            .child("Zero-paid/credit is an empty payment set."),
+                            .child("Split across methods"),
                     ),
             )
             .child(match &validation {
@@ -1591,7 +1505,8 @@ impl SaleEntryView {
             self.autosave_note.clone()
         };
         div()
-            .h(px(52.))
+            .flex_none()
+            .h(px(60.))
             .flex()
             .items_center()
             .justify_between()
@@ -1629,6 +1544,11 @@ impl SaleEntryView {
                 div()
                     .flex()
                     .gap_2()
+                    .children(self.current_total(cx).map(|amount| {
+                        counter::total("Sale total", pricing::currency(amount))
+                            .gap_3()
+                            .mr_3()
+                    }))
                     .child(self.view_button(
                         "New sale",
                         None,
@@ -1643,7 +1563,7 @@ impl SaleEntryView {
                         } else {
                             "Complete sale"
                         },
-                        Some("Deduct stock + record payments"),
+                        None,
                         self.final_save_focus.clone(),
                         ButtonAction::FinalSave,
                         if self.local_store.is_some()
@@ -2036,6 +1956,15 @@ impl SaleEntryView {
             .text_color(fg)
             .text_size(px(11.))
             .font_weight(FontWeight::MEDIUM)
+            .when(
+                matches!(action, ButtonAction::FinalSave | ButtonAction::NewBill),
+                |s| {
+                    s.h(px(38.))
+                        .px_4()
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                },
+            )
             .track_focus(&focus)
             .tab_stop(!disabled)
             .focus(|this| this.border_2().border_color(theme::warning()))
@@ -2135,17 +2064,6 @@ fn sale_result_label(result: &SaleSearchResult) -> String {
     }
 }
 
-fn panel() -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .p_3()
-        .rounded_md()
-        .bg(theme::panel())
-        .border_1()
-        .border_color(theme::border())
-}
-
 fn input_dropdown(content: Div, id: &'static str) -> gpui::Deferred {
     gpui::deferred(
         div()
@@ -2193,7 +2111,7 @@ fn search_popup(content: Div) -> gpui::Deferred {
 
 fn label(text: &'static str) -> Div {
     div()
-        .text_size(px(10.5))
+        .text_size(px(11.5))
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme::ink_soft())
         .child(text)

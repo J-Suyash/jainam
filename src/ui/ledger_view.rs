@@ -164,7 +164,7 @@ impl LedgerView {
             .flex()
             .items_center()
             .justify_between()
-            .h(px(48.))
+            .h(px(54.))
             .px_4()
             .child(
                 div()
@@ -192,7 +192,7 @@ impl LedgerView {
                         div()
                             .text_size(px(10.5))
                             .text_color(theme::ink_muted())
-                            .child(format!("{parties} party(ies)")),
+                            .child(format!("Parties: {parties}")),
                     )
                     .child(refresh_button(cx)),
             )
@@ -219,9 +219,6 @@ impl LedgerView {
             .gap_3()
             .px_4()
             .py_2()
-            .bg(theme::panel())
-            .border_b_1()
-            .border_color(theme::border())
             .child(summary_box(
                 "Total payable",
                 optional_money(payable),
@@ -244,10 +241,10 @@ impl LedgerView {
                 div()
                     .flex_1()
                     .min_w(px(240.))
-                    .text_size(px(9.5))
+                    .text_size(px(11.5))
                     .text_color(theme::ink_muted())
                     .child(
-                        "Signed balances: positive = Jainam owes the supplier (payable); negative = the customer owes Jainam (receivable). Bill balance is the unsigned outstanding for one bill. Drafts and walk-in cash sales never appear here.",
+                        "Positive balances are payable; negative balances are receivable. Bill balances show the outstanding amount. Drafts and walk-in cash sales are excluded.",
                     ),
             )
     }
@@ -489,6 +486,7 @@ fn summary_box(
 ) -> Div {
     let note: SharedString = note.into();
     div()
+        .flex_1()
         .min_w(px(190.))
         .flex()
         .flex_col()
@@ -498,17 +496,17 @@ fn summary_box(
         .rounded_md()
         .border_1()
         .border_color(theme::border())
-        .bg(theme::app_bg())
+        .bg(theme::panel())
         .child(
             div()
-                .text_size(px(9.5))
+                .text_size(px(12.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme::ink_muted())
                 .child(label),
         )
         .child(
             div()
-                .text_size(px(16.))
+                .text_size(px(18.))
                 .font_weight(FontWeight::BOLD)
                 .text_color(color)
                 .whitespace_nowrap()
@@ -516,7 +514,7 @@ fn summary_box(
         )
         .child(
             div()
-                .text_size(px(9.))
+                .text_size(px(11.))
                 .text_color(theme::ink_muted())
                 .child(note),
         )
