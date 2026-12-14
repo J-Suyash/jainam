@@ -13,7 +13,7 @@ use jainam_inventory::sale_document::{
 use jainam_inventory::storage::{
     CreatePurchaseItemOnAdd, LocalStore, SaveSaleCapture, SavedSaleReceipt,
 };
-use rusqlite::{Connection, OpenFlags, types::Value};
+use rusqlite::{types::Value, Connection, OpenFlags};
 use uuid::Uuid;
 
 struct Scratch(PathBuf);

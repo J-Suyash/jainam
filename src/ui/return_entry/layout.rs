@@ -93,13 +93,16 @@ impl ReturnEntryView {
             body = body.child(self.render_source_search(cx));
         }
         body = body.child(self.render_details(cx));
-        if self.raw.kind != DraftKind::CustomerCredit {
+        if self.raw.kind != DraftKind::CustomerCredit || self.raw.credit_itemized {
             if self.raw.source.is_some() {
                 body = body.child(self.render_source_lines(cx));
             }
             body = body
                 .child(self.render_line_editor(cx))
                 .child(self.render_staged_lines(cx));
+        }
+        if self.raw.kind == DraftKind::CustomerCredit {
+            body = body.child(self.render_credit_charges(cx));
         }
         body = body.child(self.render_unavailable());
         let new = self.button(
@@ -152,11 +155,16 @@ impl ReturnEntryView {
             true,
             cx,
         );
+        let number_label = if self.raw.kind == DraftKind::PurchaseReturn {
+            "Supplier invoice number"
+        } else {
+            "App sale number"
+        };
         let mut panel = section("Optional source bill · read-only lookup")
             .child(row().items_end()
-                .child(field("Bill number / party name", self.inputs.source_query.clone(), 300.))
+                .child(field(number_label, self.inputs.source_query.clone(), 300.))
                 .child(search))
-            .child(note("Search by bill number, captured name/phone, or current linked-party name/phone. All dates; up to 100 matching completed bills."))
+            .child(note("Lookup uses the bill number only. Supplier invoice numbers and app sale numbers use separate searches; party and date distinguish duplicates."))
             .child(note(self.source_search_note.clone()));
         let results = self
             .source_results
@@ -238,12 +246,28 @@ impl ReturnEntryView {
     fn render_details(&mut self, cx: &mut Context<Self>) -> Div {
         let credit = self.raw.kind == DraftKind::CustomerCredit;
         let mut details = section(if credit {
-            "Commercial customer credit · amount-only raw draft"
+            if self.raw.credit_itemized {
+                "Commercial customer credit · itemized raw draft"
+            } else {
+                "Commercial customer credit · amount-only raw draft"
+            }
         } else {
             "Return details · entered text"
         });
         if credit {
-            details = details.child(note("Commercial credit note · not a statutory GST credit document. Amount only · no stock effect. No note exists and no old bill is cleared by this draft."));
+            details = details.child(note(if self.raw.credit_itemized { "Commercial credit note · itemized goods may affect stock only after a future validated issuance. This draft posts nothing." } else { "Commercial credit note · not a statutory GST credit document. Amount-only mode · no stock effect. This draft posts nothing." }));
+            let mode = self.button(
+                "credit-mode-toggle",
+                if self.raw.credit_itemized {
+                    "Switch to amount-only"
+                } else {
+                    "Switch to itemized"
+                },
+                DraftAction::ToggleCreditMode(!self.raw.credit_itemized),
+                false,
+                cx,
+            );
+            details = details.child(row().child(mode));
         }
         let date_label = if credit {
             "Note date · entered"
@@ -275,7 +299,7 @@ impl ReturnEntryView {
                 280.,
             ));
         }
-        if credit {
+        if credit && !self.raw.credit_itemized {
             fields = fields.child(field(
                 "Entered credit amount ₹",
                 self.inputs.credit_amount.clone(),
@@ -356,9 +380,69 @@ impl ReturnEntryView {
             .child(note("Date, amounts and business eligibility are not validated in UI-1. Blank/invalid values remain raw and editable; autosave does not make them valid."))
     }
 
+    fn render_credit_charges(&mut self, cx: &mut Context<Self>) -> Div {
+        let mut panel = section("Charge deductions · entered manually")
+            .child(note("Charges reduce customer credit. No charge or GST is inferred; optional GST is a separate editable raw amount."));
+        let add = self.button(
+            "add-credit-charge",
+            "Add charge deduction",
+            DraftAction::AddCreditCharge,
+            false,
+            cx,
+        );
+        panel = panel.child(
+            row()
+                .flex_wrap()
+                .child(field(
+                    "Description",
+                    self.inputs.charge_description.clone(),
+                    250.,
+                ))
+                .child(field(
+                    "Deduction ₹",
+                    self.inputs.charge_amount.clone(),
+                    150.,
+                ))
+                .child(field(
+                    "Optional GST ₹",
+                    self.inputs.charge_gst.clone(),
+                    150.,
+                ))
+                .child(add),
+        );
+        for charge in self.raw.credit_charges.clone() {
+            let edit = self.button(
+                format!("edit-charge-{}", charge.id),
+                "Edit",
+                DraftAction::EditCreditCharge(charge.id),
+                false,
+                cx,
+            );
+            let remove = self.button(
+                format!("remove-charge-{}", charge.id),
+                "Remove",
+                DraftAction::RemoveCreditCharge(charge.id),
+                false,
+                cx,
+            );
+            panel = panel.child(
+                row()
+                    .justify_between()
+                    .child(note(format!(
+                        "{} · deduction ₹{} · optional GST ₹{}",
+                        shown(&charge.description),
+                        shown(&charge.amount),
+                        shown(&charge.gst)
+                    )))
+                    .child(row().child(edit).child(remove)),
+            );
+        }
+        panel
+    }
+
     fn render_source_lines(&mut self, cx: &mut Context<Self>) -> Div {
-        let mut panel = section("Frozen source lines · select one for raw bucket staging")
-            .child(note("Original quantity is NOT remaining returnable quantity. Previous returns / remaining allowance are unavailable. Nothing is automatically selected."));
+        let mut panel = section("Selected bill · frozen lines")
+            .child(note("Imported source facts stay pinned; editable values are draft overrides. Remaining return quantity is unavailable."));
         let Some(source) = self.source.clone() else {
             return panel.child(note("Source is not verified. New source-line selection and staging are blocked; existing raw lines stay intact."));
         };
@@ -367,7 +451,7 @@ impl ReturnEntryView {
             shown(&source.original_total)
         )));
         let rate = if self.raw.kind == DraftKind::PurchaseReturn {
-            "original entered vendor rate"
+            "original supplier rate"
         } else {
             "original entered selling price"
         };
@@ -390,11 +474,8 @@ impl ReturnEntryView {
                         shown(&line.barcode),
                         line.line_id
                     )))
-                    .child(note(format!(
-                        "Original quantity {} · {rate} ₹{} / unit · return valuation unavailable",
-                        shown(&line.original_quantity),
-                        shown(&line.original_entered_rate)
-                    )))
+                    .child(note(format!("Original qty {} · {rate} ₹{} · item discount {} {} · GST {} / {} / {} · bill discount {} {} (captured)", shown(&line.original_quantity), shown(&line.original_entered_rate), shown(&line.original.discount_mode), shown(&line.original.discount_value), shown(&line.original.cgst), shown(&line.original.sgst), shown(&line.original.igst), shown(&line.original.bill_discount_mode), shown(&line.original.bill_discount_value))))
+                    .child(note(line.original.allocated_bill_discount.as_ref().map_or_else(|| if line.original.bill_discount_share_unavailable.is_empty() { "Allocated original bill-discount share unavailable.".to_owned() } else { line.original.bill_discount_share_unavailable.clone() }, |share| format!("Original bill-discount share allocated by the pure frozen-source basis: ₹{share} (not a return total)."))))
                     .child(row().mt_1().child(select)),
             );
         }
@@ -423,10 +504,24 @@ impl ReturnEntryView {
                         180.,
                     ))
                     .child(field(
-                        "Entered return rate ₹ / unit",
+                        "Entered rate ₹ / unit",
                         self.inputs.rate.clone(),
                         185.,
-                    )),
+                    ))
+                    .child(field(
+                        "Discount type",
+                        self.inputs.discount_mode.clone(),
+                        145.,
+                    ))
+                    .child(field(
+                        "Item discount",
+                        self.inputs.discount_value.clone(),
+                        135.,
+                    ))
+                    .child(field("GST mode", self.inputs.gst_mode.clone(), 135.))
+                    .child(field("CGST", self.inputs.cgst.clone(), 100.))
+                    .child(field("SGST", self.inputs.sgst.clone(), 100.))
+                    .child(field("IGST", self.inputs.igst.clone(), 100.)),
             );
             let search = self.button(
                 "search-items",
@@ -469,8 +564,17 @@ impl ReturnEntryView {
                 }
             }
         } else if let Some(pin) = &self.raw.editor.source {
-            panel = panel.child(note(format!("Frozen item {} · barcode {} · r{} / line {}", shown(&self.raw.editor.name), shown(&self.raw.editor.barcode), pin.completed_revision, pin.line_id)))
-                .child(note("Source identity and original rate are read-only above. Linked return rate/value is unavailable; it is not copied from the entered source price."));
+            panel = panel.child(note(format!("Source line {} · immutable identity {} / revision {} · original rate/discount/GST are shown above; edits below are overrides.", pin.line_id, pin.document_id, pin.completed_revision)))
+                .child(row().flex_wrap().items_end()
+                    .child(field("Editable item name", self.inputs.name.clone(), 240.))
+                    .child(field("Entered rate ₹ / unit", self.inputs.rate.clone(), 160.))
+                    .child(field("Discount type", self.inputs.discount_mode.clone(), 140.))
+                    .child(field("Item discount", self.inputs.discount_value.clone(), 130.))
+                    .child(field(if self.raw.kind == DraftKind::SalesReturn { "GST mode · manual" } else { "GST mode override" }, self.inputs.gst_mode.clone(), 140.))
+                    .child(field("CGST", self.inputs.cgst.clone(), 90.))
+                    .child(field("SGST", self.inputs.sgst.clone(), 90.))
+                    .child(field("IGST", self.inputs.igst.clone(), 90.)))
+                .child(note(if self.raw.kind == DraftKind::SalesReturn { "Captured sale rate is GST-inclusive; its GST split is not stored. GST override remains blank/manual." } else { "Source values are starting values only; no proportional return valuation is computed." }));
         } else {
             return panel.child(note(
                 "Choose a verified immutable source line above to open the bucket editor.",
@@ -521,15 +625,99 @@ impl ReturnEntryView {
     }
 
     fn render_staged_lines(&mut self, cx: &mut Context<Self>) -> Div {
-        let mut panel = section("Staged raw return lines · not validated / not posted")
-            .child(note(format!("{} raw line(s). Buckets/rates below are entered text, not derived totals or a stock reservation.", self.raw.lines.len())));
-        for line in self.raw.lines.clone() {
+        let mut panel = section("Adjustment lines · draft")
+            .child(note(format!("{} rows · entered rates/discounts/GST are editable; no derived amounts or stock reservation.", self.raw.lines.len())));
+        let mut staged = self.raw.lines.clone();
+        staged.sort_by_key(|line| {
+            line.raw.source.as_ref().map_or_else(
+                || {
+                    self.raw.party.as_ref().map_or_else(
+                        || "manual-unlinked".to_owned(),
+                        |party| format!("party:{}", party.id),
+                    )
+                },
+                |pin| {
+                    self.raw
+                        .sources
+                        .iter()
+                        .find(|source| {
+                            source.document_id == pin.document_id
+                                && source.completed_revision == pin.completed_revision
+                        })
+                        .and_then(|source| source.party_id)
+                        .map_or_else(
+                            || format!("source:{}", pin.document_id),
+                            |party| format!("party:{party}"),
+                        )
+                },
+            )
+        });
+        let mut last_group = None::<String>;
+        for line in staged {
+            let (group_key, group_label) = if let Some(pin) = line.raw.source.as_ref() {
+                let source = self.raw.sources.iter().find(|source| {
+                    source.document_id == pin.document_id
+                        && source.completed_revision == pin.completed_revision
+                });
+                let key = source.and_then(|source| source.party_id).map_or_else(
+                    || format!("source:{}", pin.document_id),
+                    |party| format!("party:{party}"),
+                );
+                let label = source.map_or_else(
+                    || format!("Unlinked source party · {}", pin.document_id),
+                    |source| {
+                        source.party_id.map_or_else(
+                            || {
+                                format!(
+                                    "{} · unlinked source {}",
+                                    shown(&source.party_name),
+                                    source.number
+                                )
+                            },
+                            |party| format!("{} · party {}", shown(&source.party_name), party),
+                        )
+                    },
+                );
+                (key, label)
+            } else if let Some(party) = self.raw.party.as_ref() {
+                (
+                    format!("party:{}", party.id),
+                    format!("{} · party {}", shown(&party.name), party.id),
+                )
+            } else {
+                (
+                    "manual-unlinked".into(),
+                    format!("Unlinked party · {}", shown(&self.raw.party_name)),
+                )
+            };
+            if last_group.as_deref() != Some(group_key.as_str()) {
+                panel = panel.child(
+                    div()
+                        .pt_2()
+                        .child(note(format!("Party group · {group_label}"))),
+                );
+                last_group = Some(group_key);
+            }
             let origin = line.raw.source.as_ref().map_or_else(
                 || "Without source".into(),
                 |pin| {
+                    let doc = self.raw.sources.iter().find(|source| {
+                        source.document_id == pin.document_id
+                            && source.completed_revision == pin.completed_revision
+                    });
                     format!(
-                        "Completed r{} · source line {}",
-                        pin.completed_revision, pin.line_id
+                        "{} · {} · party {} · {} · r{} · line {}",
+                        if self.raw.kind == DraftKind::PurchaseReturn {
+                            "Original supplier invoice"
+                        } else {
+                            "Original sale bill"
+                        },
+                        doc.map_or("unknown", |source| source.number.as_str()),
+                        doc.map_or("unresolved", |source| source.party_name.as_str()),
+                        doc.and_then(|source| source.party_id)
+                            .map_or_else(|| "unlinked".into(), |id| id.to_string()),
+                        pin.completed_revision,
+                        pin.line_id
                     )
                 },
             );
@@ -565,11 +753,10 @@ impl ReturnEntryView {
             return section("Financial status · pending, no note issued")
                 .child(note("Validated credit amount / available balance / note history: unavailable. Durable party selection is not customer-role validation. This is not a bearer note or a bill-payment operation."));
         }
-        section("Inventory and settlement · unavailable in this draft-only slice")
-            .child(note("Current sellable stock: unavailable · damaged stock: unavailable · physical stock: unavailable · projected buckets: unavailable."))
-            .child(note("Prior returns / remaining returnable quantity: unavailable · return valuation / GST reversal / rounding: unavailable."))
-            .child(note("Current source due / due reduction / due after / residual refund or carried credit: unavailable. Original bill quantity and total are not current availability or due."))
-            .child(note("No amounts or stock effects have been computed. Canonical backend valuation, stock-bucket, settlement and conflict readers are pending; no freight refund is assumed."))
+        section("Review summary")
+            .child(note(format!("{} adjustment row(s) · entered rates and deductions only · derived amount: pending", self.raw.lines.len())))
+            .child(note("Return quantity allowance, current due, GST reversal, stock buckets and settlement: unavailable."))
+            .child(note("No amount, inventory or financial document has been calculated or posted. Issuing unavailable."))
     }
 
     fn button(

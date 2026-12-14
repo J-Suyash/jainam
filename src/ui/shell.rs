@@ -75,8 +75,8 @@ impl ShellPage {
         match self {
             Self::PurchaseEntry => "Purchase entry",
             Self::SaleEntry => "Sale entry",
-            Self::PurchaseReturn => "Purchase return",
-            Self::SalesReturn => "Sales return",
+            Self::PurchaseReturn => "Purchase / debit return",
+            Self::SalesReturn => "Sales / credit return",
             Self::CreditNotes => "Credit notes",
             Self::History => "History",
             Self::Ledger => "Ledger",
@@ -105,8 +105,8 @@ impl ShellPage {
         match self {
             Self::PurchaseEntry => "Jainam Book House — Purchase entry",
             Self::SaleEntry => "Jainam Book House — Sale entry",
-            Self::PurchaseReturn => "Jainam Book House — Purchase return (draft only)",
-            Self::SalesReturn => "Jainam Book House — Sales return (draft only)",
+            Self::PurchaseReturn => "Jainam Book House — Purchase return / supplier debit return (draft)",
+            Self::SalesReturn => "Jainam Book House — Sales return / customer credit return (draft)",
             Self::CreditNotes => "Jainam Book House — Credit notes (draft only)",
             Self::History => "Jainam Book House — History",
             Self::Ledger => "Jainam Book House — Ledger",

@@ -86,14 +86,49 @@ pub(super) struct SourceLinePin {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(super) struct OriginalLineSnapshot {
+    pub name: String,
+    pub quantity: String,
+    pub rate: String,
+    pub discount_mode: String,
+    pub discount_value: String,
+    pub gst_mode: String,
+    pub sgst: String,
+    pub cgst: String,
+    pub igst: String,
+    pub bill_discount_mode: String,
+    pub bill_discount_value: String,
+    #[serde(default)]
+    pub allocated_bill_discount: Option<String>,
+    #[serde(default)]
+    pub bill_discount_share_unavailable: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct RawLine {
     pub source: Option<SourceLinePin>,
+    /// Frozen source facts remain separate from operator-editable overrides.
+    #[serde(default)]
+    pub original: Option<OriginalLineSnapshot>,
     pub item: Option<ItemLink>,
     pub name: String,
     pub barcode: String,
     pub sellable: String,
     pub damaged: String,
     pub rate: String,
+    #[serde(default)]
+    pub discount_mode: String,
+    #[serde(default)]
+    pub discount_value: String,
+    #[serde(default)]
+    pub gst_mode: String,
+    #[serde(default)]
+    pub sgst: String,
+    #[serde(default)]
+    pub cgst: String,
+    #[serde(default)]
+    pub igst: String,
 }
 
 impl RawLine {
@@ -119,6 +154,15 @@ pub(super) struct StagedLine {
     pub raw: RawLine,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CreditCharge {
+    pub id: Uuid,
+    pub description: String,
+    pub amount: String,
+    pub gst: String,
+}
+
 /// Financially invalid text is valid *raw draft* data. Only structural/version
 /// problems make restoration fail; no number/date/quantity is normalized here.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,7 +178,23 @@ pub(super) struct RawDraft {
     pub reason: String,
     pub supplier_reference: String,
     pub credit_amount: String,
+    #[serde(default)]
+    pub credit_itemized: bool,
+    #[serde(default)]
+    pub credit_charges: Vec<CreditCharge>,
+    #[serde(default)]
+    pub credit_charge_description: String,
+    #[serde(default)]
+    pub credit_charge_amount: String,
+    #[serde(default)]
+    pub credit_charge_gst: String,
+    #[serde(default)]
+    pub credit_charge_editing: Option<Uuid>,
     pub source: Option<SourcePin>,
+    /// Sources are append-only within this workspace; rows retain their own
+    /// source-line pins so bills and parties cannot be conflated.
+    #[serde(default)]
+    pub sources: Vec<SourcePin>,
     pub editor: RawLine,
     pub editing_line: Option<Uuid>,
     pub lines: Vec<StagedLine>,
@@ -143,7 +203,7 @@ pub(super) struct RawDraft {
 impl RawDraft {
     pub(super) fn empty(kind: DraftKind) -> Self {
         Self {
-            version: 1,
+            version: 2,
             kind,
             source_query: String::new(),
             date: String::new(),
@@ -153,7 +213,14 @@ impl RawDraft {
             reason: String::new(),
             supplier_reference: String::new(),
             credit_amount: String::new(),
+            credit_itemized: false,
+            credit_charges: Vec::new(),
+            credit_charge_description: String::new(),
+            credit_charge_amount: String::new(),
+            credit_charge_gst: String::new(),
+            credit_charge_editing: None,
             source: None,
+            sources: Vec::new(),
             editor: RawLine::default(),
             editing_line: None,
             lines: Vec::new(),
@@ -178,7 +245,7 @@ impl RawDraft {
     }
 
     fn validate(&self, expected: DraftKind) -> Result<(), String> {
-        if self.version != 1 || self.kind != expected {
+        if self.version != 2 || self.kind != expected {
             return Err("Unsupported draft version or wrong page namespace.".into());
         }
         if let Some(party) = &self.party {
@@ -194,13 +261,46 @@ impl RawDraft {
                 return Err("Invalid saved completed-source identity.".into());
             }
         }
+        let mut source_ids = HashSet::new();
+        for source in &self.sources {
+            if source.document_id.is_nil()
+                || source.completed_revision <= 0
+                || !source_ids.insert((source.document_id, source.completed_revision))
+            {
+                return Err(
+                    "Invalid or duplicate source revision in this adjustment workspace.".into(),
+                );
+            }
+        }
+        if expected == DraftKind::CustomerCredit && self.source.is_some() {
+            return Err("A standalone credit note cannot claim a source bill.".into());
+        }
         if expected == DraftKind::CustomerCredit
-            && (self.source.is_some()
-                || self.editor.has_work()
-                || !self.lines.is_empty()
-                || self.editing_line.is_some())
+            && !self.credit_itemized
+            && (!self.lines.is_empty() || self.editor.has_work() || self.editing_line.is_some())
         {
-            return Err("An amount-only note draft cannot contain stock lines.".into());
+            return Err("Amount-only credit note cannot contain hidden item rows.".into());
+        }
+        if expected != DraftKind::CustomerCredit
+            && (self.credit_itemized
+                || !self.credit_charges.is_empty()
+                || self.credit_charge_editing.is_some())
+        {
+            return Err("Return drafts cannot contain customer-credit charges.".into());
+        }
+        let mut charge_ids = HashSet::new();
+        if self
+            .credit_charges
+            .iter()
+            .any(|charge| charge.id.is_nil() || !charge_ids.insert(charge.id))
+        {
+            return Err("Invalid or duplicate credit charge row identity.".into());
+        }
+        if self
+            .credit_charge_editing
+            .is_some_and(|id| !charge_ids.contains(&id))
+        {
+            return Err("Saved charge editor points to a missing charge row.".into());
         }
         let mut ids = HashSet::new();
         for line in &self.lines {
@@ -219,10 +319,13 @@ impl RawDraft {
         {
             if let Some(pin) = &line.source {
                 if pin.line_id.is_nil()
-                    || !self.source.as_ref().is_some_and(|source| {
+                    || !(self.source.as_ref().is_some_and(|source| {
                         source.document_id == pin.document_id
                             && source.completed_revision == pin.completed_revision
-                    })
+                    }) || self.sources.iter().any(|source| {
+                        source.document_id == pin.document_id
+                            && source.completed_revision == pin.completed_revision
+                    }))
                 {
                     return Err("Saved line is not bound to the pinned completed source.".into());
                 }
@@ -230,7 +333,10 @@ impl RawDraft {
                 return Err("Linked-source draft contains an unlinked line.".into());
             }
             if let Some(item) = &line.item {
-                if item.id.is_nil() || item.name != line.name || item.barcode != line.barcode {
+                if item.id.is_nil()
+                    || (line.source.is_none()
+                        && (item.name != line.name || item.barcode != line.barcode))
+                {
                     return Err("Saved item link does not match its raw fields.".into());
                 }
             }
@@ -239,8 +345,8 @@ impl RawDraft {
     }
 
     pub(super) fn stage_line(&mut self) -> Result<(), String> {
-        if self.kind == DraftKind::CustomerCredit {
-            return Err("Amount-only notes have no stock lines.".into());
+        if self.kind == DraftKind::CustomerCredit && !self.credit_itemized {
+            return Err("Switch to itemized credit-note mode before adding item rows.".into());
         }
         if self.editor.name.trim().is_empty() && self.editor.barcode.trim().is_empty() {
             return Err("Choose a source line or enter an item description first.".into());
@@ -276,6 +382,9 @@ pub(super) enum DraftChange {
         phone: String,
         party: Option<PartyLink>,
     },
+    CreditMode(bool),
+    AddCreditCharge(CreditCharge),
+    RemoveCreditCharge(Uuid),
     Editor(RawLine, Option<Uuid>),
     RemoveLine(Uuid),
 }
@@ -287,6 +396,16 @@ impl DraftChange {
             // retains that query, so query-only lookup needs no discard prompt.
             Self::Reset => raw != &RawDraft::empty(raw.kind),
             Self::Source(_) | Self::CreditParty { .. } => raw.has_work(),
+            Self::CreditMode(itemized) => {
+                raw.kind == DraftKind::CustomerCredit
+                    && *itemized != raw.credit_itemized
+                    && if *itemized {
+                        !raw.credit_amount.is_empty()
+                    } else {
+                        !raw.lines.is_empty() || raw.editor.has_work()
+                    }
+            }
+            Self::AddCreditCharge(_) | Self::RemoveCreditCharge(_) => false,
             Self::Editor(_, _) => raw.editor.has_work() || raw.editing_line.is_some(),
             Self::RemoveLine(_) => true,
         }
@@ -298,10 +417,19 @@ impl DraftChange {
                 "Start a new empty draft? This replaces this page's raw fields and staged lines. Other pages and bill editors are untouched."
             }
             Self::Source(_) => {
-                "Change source? Staged lines and the line editor will be cleared; other entered text stays. No source bill is edited."
+                "Add/select this completed source in the workspace? Existing staged rows from other bills/parties remain pinned; only the active line editor is replaced. No source bill is edited."
             }
             Self::CreditParty { .. } => {
                 "Replace the customer on this credit-note draft with identity from the selected completed sale? Existing draft text will be kept unless you confirm. No bill or credit will be changed."
+            }
+            Self::CreditMode(true) => {
+                "Switch to itemized credit-note mode? The entered amount will be cleared after confirmation; you can instead keep the current draft."
+            }
+            Self::CreditMode(false) => {
+                "Switch to amount-only mode? Item rows will be cleared after confirmation; you can keep the current draft."
+            }
+            Self::AddCreditCharge(_) | Self::RemoveCreditCharge(_) => {
+                "Update an unissued raw charge row?"
             }
             Self::Editor(_, _) => {
                 "Replace the line editor? Its uncommitted text will be replaced. Existing staged rows stay unchanged."
@@ -334,8 +462,17 @@ impl PendingChange {
         match self.change {
             DraftChange::Reset => *raw = RawDraft::empty(raw.kind),
             DraftChange::Source(source) => {
-                raw.source = source;
-                raw.lines.clear();
+                if let Some(source) = source {
+                    if !raw.sources.iter().any(|existing| {
+                        existing.document_id == source.document_id
+                            && existing.completed_revision == source.completed_revision
+                    }) {
+                        raw.sources.push(source.clone());
+                    }
+                    raw.source = Some(source);
+                } else {
+                    raw.source = None;
+                }
                 raw.editor = RawLine::default();
                 raw.editing_line = None;
             }
@@ -343,6 +480,34 @@ impl PendingChange {
                 raw.party_name = name;
                 raw.phone = phone;
                 raw.party = party;
+            }
+            DraftChange::CreditMode(itemized) => {
+                raw.credit_itemized = itemized;
+                if itemized {
+                    raw.credit_amount.clear();
+                } else {
+                    raw.lines.clear();
+                    raw.editor = RawLine::default();
+                    raw.editing_line = None;
+                }
+            }
+            DraftChange::AddCreditCharge(charge) => {
+                if let Some(id) = raw.credit_charge_editing.take() {
+                    raw.credit_charges.retain(|existing| existing.id != id);
+                }
+                raw.credit_charges.push(charge);
+                raw.credit_charge_description.clear();
+                raw.credit_charge_amount.clear();
+                raw.credit_charge_gst.clear();
+            }
+            DraftChange::RemoveCreditCharge(id) => {
+                raw.credit_charges.retain(|charge| charge.id != id);
+                if raw.credit_charge_editing == Some(id) {
+                    raw.credit_charge_editing = None;
+                    raw.credit_charge_description.clear();
+                    raw.credit_charge_amount.clear();
+                    raw.credit_charge_gst.clear();
+                }
             }
             DraftChange::Editor(editor, editing_line) => {
                 raw.editor = editor;
@@ -394,12 +559,14 @@ impl DraftJournal {
         let loaded = store.borrow().load(self.kind.key());
         match loaded {
             Ok(Some((revision, value))) => {
-                let decoded = serde_json::from_value::<RawDraft>(value.clone())
-                    .map_err(|error| format!("Draft payload could not be read: {error}"))
-                    .and_then(|raw| {
-                        raw.validate(self.kind)?;
-                        Ok(raw)
-                    });
+                let decoded = migrate_v1(value.clone(), self.kind).and_then(|value| {
+                    serde_json::from_value::<RawDraft>(value)
+                        .map_err(|error| format!("Draft payload could not be read: {error}"))
+                        .and_then(|raw| {
+                            raw.validate(self.kind)?;
+                            Ok(raw)
+                        })
+                });
                 match decoded {
                     Ok(raw) => {
                         self.revision = revision;
@@ -465,9 +632,161 @@ impl DraftJournal {
     }
 }
 
+fn migrate_v1(mut value: Value, expected: DraftKind) -> Result<Value, String> {
+    let Some(object) = value.as_object_mut() else {
+        return Err("Draft payload is not an object.".into());
+    };
+    let version = object
+        .get("version")
+        .and_then(Value::as_u64)
+        .ok_or("Draft version is missing")?;
+    let kind = object
+        .get("kind")
+        .and_then(Value::as_str)
+        .ok_or("Draft kind is missing")?;
+    if kind
+        != serde_json::to_value(expected)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .as_deref()
+            .unwrap_or("")
+    {
+        return Err("Draft belongs to another page.".into());
+    }
+    if version == 1 {
+        let source = object.get("source").cloned().unwrap_or(Value::Null);
+        object.insert(
+            "sources".into(),
+            if source.is_null() {
+                Value::Array(vec![])
+            } else {
+                Value::Array(vec![source])
+            },
+        );
+        object.insert("version".into(), Value::from(2));
+        for line in object
+            .get_mut("lines")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+            .filter_map(|line| line.get_mut("raw"))
+        {
+            line.as_object_mut()
+                .ok_or("Malformed v1 line")?
+                .insert("original".into(), Value::Null);
+            for key in [
+                "discount_mode",
+                "discount_value",
+                "gst_mode",
+                "sgst",
+                "cgst",
+                "igst",
+            ] {
+                line.as_object_mut()
+                    .unwrap()
+                    .insert(key.into(), Value::String(String::new()));
+            }
+        }
+        if let Some(editor) = object.get_mut("editor").and_then(Value::as_object_mut) {
+            editor.insert("original".into(), Value::Null);
+            for key in [
+                "discount_mode",
+                "discount_value",
+                "gst_mode",
+                "sgst",
+                "cgst",
+                "igst",
+            ] {
+                editor.insert(key.into(), Value::String(String::new()));
+            }
+        }
+    } else if version != 2 {
+        return Err("Unsupported draft version.".into());
+    }
+    // The migration output is deliberately normalized only structurally. Raw
+    // entered strings remain byte-for-byte unchanged; absent v2 fields receive
+    // empty/null defaults so deny_unknown_fields can still protect corruption.
+    if let Some(editor) = object.get_mut("editor").and_then(Value::as_object_mut) {
+        editor.entry("original").or_insert(Value::Null);
+        for key in [
+            "discount_mode",
+            "discount_value",
+            "gst_mode",
+            "sgst",
+            "cgst",
+            "igst",
+        ] {
+            editor.entry(key).or_insert(Value::String(String::new()));
+        }
+    }
+    if let Some(lines) = object.get_mut("lines").and_then(Value::as_array_mut) {
+        for staged in lines {
+            let line = staged
+                .get_mut("raw")
+                .and_then(Value::as_object_mut)
+                .ok_or("Malformed staged line")?;
+            line.entry("original").or_insert(Value::Null);
+            for key in [
+                "discount_mode",
+                "discount_value",
+                "gst_mode",
+                "sgst",
+                "cgst",
+                "igst",
+            ] {
+                line.entry(key).or_insert(Value::String(String::new()));
+            }
+        }
+    }
+    Ok(value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credit_note_modes_guard_discarded_data_and_charge_rows_round_trip() {
+        let mut raw = RawDraft::empty(DraftKind::CustomerCredit);
+        raw.credit_amount = "175.00".into();
+        let mode = DraftChange::CreditMode(true);
+        assert!(mode.requires_confirmation(&raw));
+        let before = raw.clone();
+        drop(PendingChange::new(&raw, mode.clone()));
+        assert_eq!(raw, before);
+        PendingChange::new(&raw, mode).apply(&mut raw).unwrap();
+        assert!(raw.credit_amount.is_empty());
+        assert!(raw.credit_itemized);
+
+        raw.editor.name = "Returned item".into();
+        raw.editor.sellable = "2".into();
+        raw.stage_line().unwrap();
+        let back_to_amount = DraftChange::CreditMode(false);
+        assert!(back_to_amount.requires_confirmation(&raw));
+        PendingChange::new(&raw, back_to_amount)
+            .apply(&mut raw)
+            .unwrap();
+        assert!(raw.lines.is_empty());
+        assert!(!raw.credit_itemized);
+
+        let charge = CreditCharge {
+            id: Uuid::new_v4(),
+            description: "Restocking fee".into(),
+            amount: "20".into(),
+            gst: "3.60".into(),
+        };
+        PendingChange::new(&raw, DraftChange::AddCreditCharge(charge.clone()))
+            .apply(&mut raw)
+            .unwrap();
+        assert_eq!(raw.credit_charges, vec![charge]);
+        raw.credit_charge_description = "Updated fee".into();
+        raw.credit_charge_amount = "25".into();
+        raw.credit_charge_gst = "4.50".into();
+        let value = serde_json::to_value(raw.clone()).unwrap();
+        let restored: RawDraft = serde_json::from_value(value).unwrap();
+        assert_eq!(restored, raw);
+        assert!(restored.validate(DraftKind::CustomerCredit).is_ok());
+    }
 
     fn store() -> SharedDraftStore {
         Rc::new(RefCell::new(DraftStore::open(":memory:").unwrap()))
@@ -626,7 +945,13 @@ mod tests {
         PendingChange::new(&raw, DraftChange::Source(None))
             .apply(&mut raw)
             .unwrap();
-        assert!(raw.source.is_none() && raw.lines.is_empty() && !raw.editor.has_work());
+        assert_eq!(raw.source, None);
+        assert_eq!(
+            raw.lines.len(),
+            1,
+            "switching lookup source must not discard staged rows"
+        );
+        assert!(!raw.editor.has_work());
         assert_eq!(original.lines[0].raw.sellable, "-invalid..");
     }
 
@@ -783,5 +1108,103 @@ mod tests {
         assert_eq!(raw.phone, "9000000000");
         assert!(raw.source.is_none() && raw.lines.is_empty());
         assert!(raw.validate(DraftKind::CustomerCredit).is_ok());
+    }
+
+    #[test]
+    fn v1_payload_migrates_without_changing_raw_text_or_original_blob() {
+        let mut old = RawDraft::empty(DraftKind::SalesReturn);
+        old.version = 1;
+        old.reason = "  preserve malformed / raw  ".into();
+        old.editor.name = "Frozen-ish name".into();
+        let mut value = serde_json::to_value(old.clone()).unwrap();
+        let object = value.as_object_mut().unwrap();
+        object.remove("sources");
+        object.insert("version".into(), Value::from(1));
+        object
+            .get_mut("editor")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("original");
+        for key in [
+            "discount_mode",
+            "discount_value",
+            "gst_mode",
+            "sgst",
+            "cgst",
+            "igst",
+            "bill_discount_mode",
+            "bill_discount_value",
+        ] {
+            object
+                .get_mut("editor")
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove(key);
+        }
+        let migrated = migrate_v1(value, DraftKind::SalesReturn).unwrap();
+        let restored: RawDraft = serde_json::from_value(migrated).unwrap();
+        assert_eq!(restored.version, 2);
+        assert_eq!(restored.reason, "  preserve malformed / raw  ");
+        assert_eq!(restored.editor.name, "Frozen-ish name");
+        assert_eq!(restored.editor.original, None);
+        restored.validate(DraftKind::SalesReturn).unwrap();
+    }
+
+    #[test]
+    fn appending_source_revisions_keeps_rows_and_party_identity_pins_distinct() {
+        let mut raw = RawDraft::empty(DraftKind::PurchaseReturn);
+        let mut first = SourcePin {
+            document_id: Uuid::new_v4(),
+            completed_revision: 2,
+            number: "SUP-77".into(),
+            bill_date: "2026-01-01".into(),
+            party_name: "Same display".into(),
+            contact: "".into(),
+            party_id: Some(Uuid::new_v4()),
+        };
+        let first_row = RawLine {
+            source: Some(SourceLinePin {
+                document_id: first.document_id,
+                completed_revision: 2,
+                line_id: Uuid::new_v4(),
+            }),
+            original: Some(OriginalLineSnapshot {
+                rate: "40".into(),
+                ..OriginalLineSnapshot::default()
+            }),
+            name: "Item A override".into(),
+            rate: "41".into(),
+            ..RawLine::default()
+        };
+        raw.sources.push(first.clone());
+        raw.source = Some(first.clone());
+        raw.lines.push(StagedLine {
+            id: Uuid::new_v4(),
+            raw: first_row.clone(),
+        });
+        first.document_id = Uuid::new_v4();
+        first.party_id = Some(Uuid::new_v4());
+        first.number = "SUP-77".into();
+        PendingChange::new(&raw, DraftChange::Source(Some(first.clone())))
+            .apply(&mut raw)
+            .unwrap();
+        let mut second_row = first_row;
+        second_row.source.as_mut().unwrap().document_id = first.document_id;
+        second_row.source.as_mut().unwrap().line_id = Uuid::new_v4();
+        second_row.original.as_mut().unwrap().rate = "90".into();
+        second_row.rate = "88".into();
+        raw.lines.push(StagedLine {
+            id: Uuid::new_v4(),
+            raw: second_row.clone(),
+        });
+        assert_eq!(raw.lines.len(), 2);
+        assert_ne!(raw.lines[0].raw.source, raw.lines[1].raw.source);
+        assert_ne!(raw.sources[0].party_id, raw.sources[1].party_id);
+        assert_eq!(raw.lines[0].raw.rate, "41");
+        assert_eq!(raw.lines[0].raw.original.as_ref().unwrap().rate, "40");
+        assert_eq!(raw.lines[1].raw.rate, "88");
+        raw.validate(DraftKind::PurchaseReturn).unwrap();
     }
 }

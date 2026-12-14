@@ -1332,7 +1332,10 @@ impl HistoryView {
                 };
                 if let Some(draft_kind) = return_kind {
                     actions = actions.child(self.adjustment_button(
-                        "Return draft",
+                        match draft_kind {
+                            DraftKind::PurchaseReturn => "Debit return",
+                            _ => "Credit return",
+                        },
                         draft_kind,
                         document_id,
                         revision,

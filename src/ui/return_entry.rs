@@ -13,7 +13,9 @@ use uuid::Uuid;
 
 use super::bill_actions::{AddItem, Dismiss, FocusNext, FocusPrev, FocusSearch, NextField};
 use super::text_input::TextInput;
-use draft::{DraftChange, DraftJournal, ItemLink, PartyLink, PendingChange, RawDraft, RawLine};
+use draft::{
+    CreditCharge, DraftChange, DraftJournal, ItemLink, PartyLink, PendingChange, RawDraft, RawLine,
+};
 pub(crate) use draft::{DraftKind, SharedDraftStore};
 pub(crate) use lookup::LookupReader;
 use lookup::{LookupStamp, SearchBatch, SourceFacts, SourceMatch};
@@ -39,6 +41,10 @@ enum DraftAction {
     EditLine(Uuid),
     RemoveLine(Uuid),
     ClearEditor,
+    ToggleCreditMode(bool),
+    AddCreditCharge,
+    EditCreditCharge(Uuid),
+    RemoveCreditCharge(Uuid),
 }
 
 struct Inputs {
@@ -49,11 +55,20 @@ struct Inputs {
     reason: Entity<TextInput>,
     supplier_reference: Entity<TextInput>,
     credit_amount: Entity<TextInput>,
+    charge_description: Entity<TextInput>,
+    charge_amount: Entity<TextInput>,
+    charge_gst: Entity<TextInput>,
     name: Entity<TextInput>,
     barcode: Entity<TextInput>,
     sellable: Entity<TextInput>,
     damaged: Entity<TextInput>,
     rate: Entity<TextInput>,
+    discount_mode: Entity<TextInput>,
+    discount_value: Entity<TextInput>,
+    gst_mode: Entity<TextInput>,
+    cgst: Entity<TextInput>,
+    sgst: Entity<TextInput>,
+    igst: Entity<TextInput>,
 }
 
 impl Inputs {
@@ -65,24 +80,39 @@ impl Inputs {
             cx.new(|cx| TextInput::new(placeholder, cx))
         }
         let fields = Self {
-            source_query: input("Bill number or party name", cx),
+            source_query: input("Supplier invoice / sale number", cx),
             date: input("Return / note date", cx),
             party_name: input("Entered name is not a selected party", cx),
             phone: input("Phone as entered", cx),
             reason: input("Reason / explanation", cx),
             supplier_reference: input("Optional supplier credit-note reference", cx),
             credit_amount: input("Enter amount — no default", cx),
+            charge_description: input("Charge description", cx),
+            charge_amount: input("Charge deduction", cx),
+            charge_gst: input("Optional GST", cx),
             name: input("Item name / raw description", cx),
             barcode: input("Barcode — keep leading zeros", cx),
             sellable: input("Enter quantity", cx),
             damaged: input("Enter quantity", cx),
             rate: input("Enter rate — no inferred price", cx),
+            discount_mode: input("Discount type (captured / edit)", cx),
+            discount_value: input("Item discount", cx),
+            gst_mode: input("GST mode (captured / edit)", cx),
+            cgst: input("CGST", cx),
+            sgst: input("SGST", cx),
+            igst: input("IGST", cx),
         };
         for entity in [
             &fields.credit_amount,
+            &fields.charge_amount,
+            &fields.charge_gst,
             &fields.sellable,
             &fields.damaged,
             &fields.rate,
+            &fields.discount_value,
+            &fields.cgst,
+            &fields.sgst,
+            &fields.igst,
         ] {
             entity.update(cx, |input, cx| input.set_numeric(true, cx));
         }
@@ -98,11 +128,20 @@ impl Inputs {
             self.reason.clone(),
             self.supplier_reference.clone(),
             self.credit_amount.clone(),
+            self.charge_description.clone(),
+            self.charge_amount.clone(),
+            self.charge_gst.clone(),
             self.name.clone(),
             self.barcode.clone(),
             self.sellable.clone(),
             self.damaged.clone(),
             self.rate.clone(),
+            self.discount_mode.clone(),
+            self.discount_value.clone(),
+            self.gst_mode.clone(),
+            self.cgst.clone(),
+            self.sgst.clone(),
+            self.igst.clone(),
         ]
     }
 
@@ -115,11 +154,20 @@ impl Inputs {
             (&self.reason, &raw.reason),
             (&self.supplier_reference, &raw.supplier_reference),
             (&self.credit_amount, &raw.credit_amount),
+            (&self.charge_description, &raw.credit_charge_description),
+            (&self.charge_amount, &raw.credit_charge_amount),
+            (&self.charge_gst, &raw.credit_charge_gst),
             (&self.name, &raw.editor.name),
             (&self.barcode, &raw.editor.barcode),
             (&self.sellable, &raw.editor.sellable),
             (&self.damaged, &raw.editor.damaged),
             (&self.rate, &raw.editor.rate),
+            (&self.discount_mode, &raw.editor.discount_mode),
+            (&self.discount_value, &raw.editor.discount_value),
+            (&self.gst_mode, &raw.editor.gst_mode),
+            (&self.cgst, &raw.editor.cgst),
+            (&self.sgst, &raw.editor.sgst),
+            (&self.igst, &raw.editor.igst),
         ] {
             if entity.read(cx).content().as_ref() != value {
                 entity.update(cx, |input, cx| input.set_content(value.clone(), cx));
@@ -140,23 +188,40 @@ impl Inputs {
             next.phone = text(&self.phone, cx);
             next.invalidate_party_link();
         }
-        if raw.kind == DraftKind::CustomerCredit {
+        if raw.kind == DraftKind::CustomerCredit && !raw.credit_itemized {
             next.credit_amount = text(&self.credit_amount, cx);
         } else {
-            next.source_query = text(&self.source_query, cx);
+            if raw.kind != DraftKind::CustomerCredit {
+                next.source_query = text(&self.source_query, cx);
+            }
             if raw.kind == DraftKind::PurchaseReturn {
                 next.supplier_reference = text(&self.supplier_reference, cx);
             }
-            if raw.source.is_none() {
+            if raw.source.is_none()
+                && (raw.kind != DraftKind::CustomerCredit || raw.credit_itemized)
+            {
                 next.editor.name = text(&self.name, cx);
                 next.editor.barcode = text(&self.barcode, cx);
-                next.editor.rate = text(&self.rate, cx);
                 next.editor.invalidate_item_link();
+            } else if raw.editor.source.is_some() {
+                next.editor.name = text(&self.name, cx);
             }
+            next.editor.rate = text(&self.rate, cx);
+            next.editor.discount_mode = text(&self.discount_mode, cx);
+            next.editor.discount_value = text(&self.discount_value, cx);
+            next.editor.gst_mode = text(&self.gst_mode, cx);
+            next.editor.cgst = text(&self.cgst, cx);
+            next.editor.sgst = text(&self.sgst, cx);
+            next.editor.igst = text(&self.igst, cx);
             if raw.source.is_none() || raw.editor.source.is_some() {
                 next.editor.sellable = text(&self.sellable, cx);
                 next.editor.damaged = text(&self.damaged, cx);
             }
+        }
+        if raw.kind == DraftKind::CustomerCredit {
+            next.credit_charge_description = text(&self.charge_description, cx);
+            next.credit_charge_amount = text(&self.charge_amount, cx);
+            next.credit_charge_gst = text(&self.charge_gst, cx);
         }
         next
     }
@@ -200,7 +265,7 @@ impl ReturnEntryView {
             raw, inputs, journal, reader, installed: false, pending: None,
             source: None, source_error: None, source_results: None, party_results: None,
             item_results: None, source_generation: 0, party_generation: 0, item_generation: 0,
-            source_search_note: "No search yet. Blank search inspects the latest 24 saved rows across all dates; unfinished rows are omitted.".into(),
+            source_search_note: "Search by supplier invoice number or app sale number; party/date distinguish duplicate numbers.".into(),
             status: "Raw draft only. Values are not financially validated; invalid text is retained.".into(),
             status_error: false, button_focus: HashMap::new(), scroll: ScrollHandle::new(),
         }
@@ -235,20 +300,47 @@ impl ReturnEntryView {
         self.source_error = None;
         if let Some(pin) = &self.raw.source {
             match self.reader.pinned(self.raw.kind, pin) {
-                Ok(facts) => {
-                    let check = self
-                        .raw
-                        .lines
-                        .iter()
-                        .map(|line| &line.raw)
-                        .chain(self.raw.editor.source.is_some().then_some(&self.raw.editor))
-                        .try_for_each(|line| facts.require_line(line));
-                    match check {
-                        Ok(()) => self.source = Some(facts),
-                        Err(error) => self.source_error = Some(error),
+                Ok(facts) => self.source = Some(facts),
+                Err(error) => self.source_error = Some(error),
+            }
+        }
+        {
+            for row in &self.raw.lines {
+                let Some(line_pin) = row.raw.source.as_ref() else {
+                    continue;
+                };
+                let Some(source_pin) = self.raw.sources.iter().find(|source| {
+                    source.document_id == line_pin.document_id
+                        && source.completed_revision == line_pin.completed_revision
+                }) else {
+                    self.source_error = Some("A staged line refers to a source not retained in this draft; staging is paused.".into());
+                    break;
+                };
+                match self
+                    .reader
+                    .pinned(self.raw.kind, source_pin)
+                    .and_then(|facts| facts.require_line(&row.raw).map(|_| facts))
+                {
+                    Ok(_) => (),
+                    Err(error) => {
+                        self.source_error = Some(error);
+                        break;
                     }
                 }
-                Err(error) => self.source_error = Some(error),
+            }
+            if let Some(line_pin) = self.raw.editor.source.as_ref() {
+                if let Some(source_pin) = self.raw.sources.iter().find(|source| {
+                    source.document_id == line_pin.document_id
+                        && source.completed_revision == line_pin.completed_revision
+                }) {
+                    if let Err(error) = self
+                        .reader
+                        .pinned(self.raw.kind, source_pin)
+                        .and_then(|facts| facts.require_line(&self.raw.editor))
+                    {
+                        self.source_error = Some(error);
+                    }
+                }
             }
         }
         cx.notify();
@@ -342,7 +434,7 @@ impl ReturnEntryView {
         self.source_results = None;
         if query.is_empty() {
             self.source_search_note =
-                "Type a bill number, party name, or phone to find completed bills.".into();
+                "Enter a supplier invoice number or app sale number. Party name/phone search is not used for source selection.".into();
             return;
         }
         match self.reader.sources(self.raw.kind, &query) {
@@ -540,7 +632,7 @@ impl ReturnEntryView {
                     stamp: LookupStamp::new(self.source_generation, self.raw.source_query.clone()),
                     rows,
                 });
-                Ok("Source search finished. Select a completed revision explicitly; phone search is deferred.".into())
+                Ok("Source-number search finished. Select a completed revision explicitly; party/date distinguish duplicates.".into())
             }
             DraftAction::SelectSource(row, stamp) => {
                 if !stamp.is_current(self.source_generation, &self.raw.source_query) {
@@ -642,12 +734,20 @@ impl ReturnEntryView {
                 self.request_change(DraftChange::Editor(editor, None), cx)
             }
             DraftAction::StageLine => {
-                if let Some(pin) = &self.raw.source {
-                    let facts = self.reader.pinned(self.raw.kind, pin)?;
-                    for line in &self.raw.lines {
-                        facts.require_line(&line.raw)?;
-                    }
-                    facts.require_line(&self.raw.editor)?;
+                if let Some(line_pin) = &self.raw.editor.source {
+                    let pin = self
+                        .raw
+                        .sources
+                        .iter()
+                        .find(|pin| {
+                            pin.document_id == line_pin.document_id
+                                && pin.completed_revision == line_pin.completed_revision
+                        })
+                        .or(self.raw.source.as_ref())
+                        .ok_or("The selected source identity is not retained; line kept.")?;
+                    self.reader
+                        .pinned(self.raw.kind, pin)?
+                        .require_line(&self.raw.editor)?;
                 }
                 self.raw.stage_line()?;
                 self.inputs.display(&self.raw, cx);
@@ -669,6 +769,42 @@ impl ReturnEntryView {
             DraftAction::ClearEditor => {
                 self.request_change(DraftChange::Editor(RawLine::default(), None), cx)
             }
+            DraftAction::ToggleCreditMode(itemized) => {
+                self.request_change(DraftChange::CreditMode(itemized), cx)
+            }
+            DraftAction::AddCreditCharge => {
+                let charge = CreditCharge {
+                    id: self.raw.credit_charge_editing.unwrap_or_else(Uuid::new_v4),
+                    description: self.raw.credit_charge_description.clone(),
+                    amount: self.raw.credit_charge_amount.clone(),
+                    gst: self.raw.credit_charge_gst.clone(),
+                };
+                if charge.description.trim().is_empty() {
+                    return Err(
+                        "Enter a charge description before adding the deduction row.".into(),
+                    );
+                }
+                self.request_change(DraftChange::AddCreditCharge(charge), cx)
+            }
+            DraftAction::RemoveCreditCharge(id) => {
+                self.request_change(DraftChange::RemoveCreditCharge(id), cx)
+            }
+            DraftAction::EditCreditCharge(id) => {
+                let charge = self
+                    .raw
+                    .credit_charges
+                    .iter()
+                    .find(|charge| charge.id == id)
+                    .ok_or("Charge row no longer exists; draft kept.")?
+                    .clone();
+                self.raw.credit_charge_editing = Some(id);
+                self.raw.credit_charge_description = charge.description;
+                self.raw.credit_charge_amount = charge.amount;
+                self.raw.credit_charge_gst = charge.gst;
+                self.inputs.display(&self.raw, cx);
+                self.journal.persist(&self.raw);
+                Ok("Charge row loaded into editable fields; save to replace it.".into())
+            }
         }
     }
 
@@ -684,16 +820,31 @@ impl ReturnEntryView {
         if self.raw.kind == DraftKind::PurchaseReturn {
             fields.push(self.inputs.supplier_reference.clone());
         }
-        if self.raw.kind == DraftKind::CustomerCredit {
+        if self.raw.kind == DraftKind::CustomerCredit && !self.raw.credit_itemized {
             fields.push(self.inputs.credit_amount.clone());
         }
+        if self.raw.kind == DraftKind::CustomerCredit {
+            fields.extend([
+                self.inputs.charge_description.clone(),
+                self.inputs.charge_amount.clone(),
+                self.inputs.charge_gst.clone(),
+            ]);
+        }
         fields.push(self.inputs.reason.clone());
-        if self.raw.kind != DraftKind::CustomerCredit {
-            if self.raw.source.is_none() {
+        if self.raw.kind != DraftKind::CustomerCredit || self.raw.credit_itemized {
+            if self.raw.source.is_none() || self.raw.editor.source.is_some() {
+                fields.push(self.inputs.name.clone());
+                if self.raw.source.is_none() {
+                    fields.push(self.inputs.barcode.clone());
+                }
                 fields.extend([
-                    self.inputs.name.clone(),
-                    self.inputs.barcode.clone(),
                     self.inputs.rate.clone(),
+                    self.inputs.discount_mode.clone(),
+                    self.inputs.discount_value.clone(),
+                    self.inputs.gst_mode.clone(),
+                    self.inputs.cgst.clone(),
+                    self.inputs.sgst.clone(),
+                    self.inputs.igst.clone(),
                 ]);
             }
             if self.raw.source.is_none() || self.raw.editor.source.is_some() {
@@ -723,7 +874,7 @@ impl ReturnEntryView {
     }
 
     fn on_add_item(&mut self, _: &AddItem, window: &mut Window, cx: &mut Context<Self>) {
-        if self.raw.kind != DraftKind::CustomerCredit {
+        if self.raw.kind != DraftKind::CustomerCredit || self.raw.credit_itemized {
             self.handle_action(DraftAction::StageLine, window, cx);
         }
     }

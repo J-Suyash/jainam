@@ -44,8 +44,7 @@ impl LocalStore {
             LEFT JOIN {prefix}_document_revisions r ON d.current_revision <> c.revision AND r.document_id = d.id AND r.revision = c.revision
             LEFT JOIN parties p ON p.id = c.{party}_party_id
         ) SELECT id, revision, number, bill_date, captured_name, contact, live_name, live_phone FROM headers
-          WHERE number LIKE ?1 ESCAPE '\\' OR captured_name LIKE ?1 ESCAPE '\\' OR contact LIKE ?1 ESCAPE '\\'
-             OR live_name LIKE ?1 ESCAPE '\\' OR live_phone LIKE ?1 ESCAPE '\\'
+           WHERE number LIKE ?1 ESCAPE '\\'
           ORDER BY number = ?2 COLLATE NOCASE DESC, updated_at_ms DESC, id LIMIT ?3");
         let query = query.trim();
         let mut stmt = self.connection.prepare(&sql)?;
