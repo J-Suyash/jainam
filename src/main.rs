@@ -19,7 +19,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    px, size, App, AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions,
+    App, AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
 use jainam_inventory::logging;
 use local_startup::{
@@ -211,6 +211,26 @@ fn main() {
         }
     };
 
+    // UI-1 adjustments share one read-only lookup handle and one additional
+    // connection to the existing UI-draft file, under three separate raw keys.
+    // Existing bill editors keep their stores and constructors unchanged.
+    let adjustment_lookup_store = match open_local_store(&database_path) {
+        Ok(store) => Some(store),
+        Err(error) => {
+            logging::warn(format!(
+                "inventory lookup unavailable for return/credit drafts: {error} ({})",
+                database_path.display()
+            ));
+            None
+        }
+    };
+    let (adjustment_draft_store, adjustment_drafts_status) = open_draft_store(&drafts_path);
+    if adjustment_draft_store.is_none() {
+        logging::warn(format!(
+            "return/credit raw draft store unavailable: {adjustment_drafts_status}"
+        ));
+    }
+
     Application::new().run(move |cx: &mut App| {
         ui::bind_keys(cx);
 
@@ -242,6 +262,9 @@ fn main() {
                             stock_local_store,
                             item_search_local_store,
                             ledger_local_store,
+                            adjustment_lookup_store,
+                            adjustment_draft_store,
+                            adjustment_drafts_status,
                             cx,
                         )
                     })
@@ -292,11 +315,7 @@ fn run_db_check(database_path: &Path, log_path: Option<&Path>) -> i32 {
         logging::warn(format!("db-check draft store unavailable: {status}"));
     }
 
-    if integrity == "ok" {
-        0
-    } else {
-        1
-    }
+    if integrity == "ok" { 0 } else { 1 }
 }
 
 fn parse_args() -> Result<Args, String> {

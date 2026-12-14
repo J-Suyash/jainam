@@ -119,7 +119,7 @@ fn scalar_i64(connection: &Connection, sql: &str) -> i64 {
 fn fresh_file_database_is_version_three_with_typed_tables() {
     let database = TempDb::new();
     let store = LocalStore::open(database.path()).expect("fresh database should initialize");
-    assert_eq!(store.schema_version().unwrap(), 7);
+    assert_eq!(store.schema_version().unwrap(), 8);
 
     let raw = database.raw();
     let tables: i64 = raw
@@ -211,7 +211,7 @@ fn version_one_database_upgrades_and_preserves_legacy_rows_without_auto_posting(
     }
 
     let store = LocalStore::open(database.path()).expect("v1 database should migrate");
-    assert_eq!(store.schema_version().unwrap(), 7);
+    assert_eq!(store.schema_version().unwrap(), 8);
 
     let raw = database.raw();
     assert_eq!(
@@ -261,11 +261,12 @@ fn migration_snapshots_the_old_database_under_a_version_named_backup() {
     // Opening migrates in place; the pre-migration copy must exist beside the
     // active file, named with the release version performing the upgrade.
     let store = LocalStore::open(database.path()).expect("v1 database should migrate");
-    assert_eq!(store.schema_version().unwrap(), 7);
+    assert_eq!(store.schema_version().unwrap(), 8);
 
-    let backup_path = database
-        .dir
-        .join(format!("inventory.backup-v{}.sqlite3", env!("CARGO_PKG_VERSION")));
+    let backup_path = database.dir.join(format!(
+        "inventory.backup-v{}.sqlite3",
+        env!("CARGO_PKG_VERSION")
+    ));
     assert!(
         backup_path.exists(),
         "pre-migration backup missing at {}",
@@ -297,10 +298,13 @@ fn migration_snapshots_the_old_database_under_a_version_named_backup() {
     assert_eq!(
         raw.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
             .unwrap(),
-        7
+        8
     );
     assert_eq!(
-        scalar_i64(&raw, "SELECT COUNT(*) FROM parties WHERE name = 'Backed Up Vendor'"),
+        scalar_i64(
+            &raw,
+            "SELECT COUNT(*) FROM parties WHERE name = 'Backed Up Vendor'"
+        ),
         1
     );
     drop(raw);
@@ -309,7 +313,7 @@ fn migration_snapshots_the_old_database_under_a_version_named_backup() {
     // Reopening an already-current database must not create another snapshot.
     drop(store);
     let reopened = LocalStore::open(database.path()).expect("current database reopens");
-    assert_eq!(reopened.schema_version().unwrap(), 7);
+    assert_eq!(reopened.schema_version().unwrap(), 8);
     let backups = fs::read_dir(&database.dir)
         .unwrap()
         .filter_map(|entry| entry.ok())
@@ -324,18 +328,18 @@ fn newer_and_foreign_databases_are_rejected_without_mutation() {
     let newer = TempDb::new();
     {
         let raw = newer.raw();
-        raw.execute_batch("PRAGMA user_version = 8;").unwrap();
+        raw.execute_batch("PRAGMA user_version = 9;").unwrap();
     }
     match LocalStore::open(newer.path()).err() {
-        Some(StorageError::FutureSchema(8)) => {}
-        other => panic!("expected FutureSchema(8), got {other:?}"),
+        Some(StorageError::FutureSchema(9)) => {}
+        other => panic!("expected FutureSchema(9), got {other:?}"),
     }
     {
         let raw = newer.raw();
         assert_eq!(
             raw.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
                 .unwrap(),
-            8
+            9
         );
         assert_eq!(
             scalar_i64(
@@ -1062,7 +1066,12 @@ fn rename_purchase_item_updates_the_master_and_rejects_conflicts() {
         .expect("renamed item stays searchable");
     assert_eq!(renamed.name, "New Name");
     assert_eq!(renamed.barcode, "BC-REN");
-    assert!(store.search_purchase_items("Old Name", 5).unwrap().is_empty());
+    assert!(
+        store
+            .search_purchase_items("Old Name", 5)
+            .unwrap()
+            .is_empty()
+    );
 
     // Renaming onto another item's name is rejected.
     let second = store
@@ -1076,7 +1085,11 @@ fn rename_purchase_item_updates_the_master_and_rejects_conflicts() {
         })
         .unwrap();
     let second_id = second.item_id;
-    assert!(store.rename_purchase_item(second_id, "new name", actor).is_err());
+    assert!(
+        store
+            .rename_purchase_item(second_id, "new name", actor)
+            .is_err()
+    );
     assert!(store.rename_purchase_item(second_id, "", actor).is_err());
 }
 
@@ -1163,7 +1176,7 @@ fn stamped_v3_with_obsolete_barcode_tables_migrates_without_reset_or_data_loss()
 
     let store = LocalStore::open(database.path())
         .expect("a stamped older layout with obsolete tables must migrate, not be rejected");
-    assert_eq!(store.schema_version().unwrap(), 7);
+    assert_eq!(store.schema_version().unwrap(), 8);
     let matches = store.search_purchase_parties("Kept Supplier", 10).unwrap();
     assert_eq!(matches.len(), 1);
     assert_eq!(matches[0].party_id, party_id);
@@ -1172,7 +1185,7 @@ fn stamped_v3_with_obsolete_barcode_tables_migrates_without_reset_or_data_loss()
     // Reopening must also accept the remaining obsolete tables, otherwise the
     // first successful migration would still lock the user out next launch.
     let store = LocalStore::open(database.path()).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 7);
+    assert_eq!(store.schema_version().unwrap(), 8);
     assert_eq!(
         store
             .search_purchase_parties("Kept Supplier", 10)

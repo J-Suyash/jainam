@@ -458,10 +458,7 @@ fn should_replace_zero_default(
     content: &str,
     new_text: &str,
 ) -> bool {
-    numeric
-        && pristine
-        && !new_text.is_empty()
-        && (covers_nonzero || is_zero_default(content))
+    numeric && pristine && !new_text.is_empty() && (covers_nonzero || is_zero_default(content))
 }
 
 /// Widen a replacement over the whole content when it replaces a pristine
@@ -1078,21 +1075,33 @@ mod tests {
     fn replace_decision_is_opt_in_and_pristine_only() {
         // Opted-in numeric field still showing its programmatic zero default.
         assert!(should_replace_zero_default(true, true, false, "0", "5"));
-        assert!(should_replace_zero_default(true, true, false, "0.00", "015"));
+        assert!(should_replace_zero_default(
+            true, true, false, "0.00", "015"
+        ));
         // Non-zero pristine default (quantity `1`) replaces wholesale too.
         assert!(should_replace_zero_default(true, true, true, "1", "2"));
         assert!(should_replace_zero_default(true, true, true, "1", "2.5"));
         // Deliberate / non-default values are never replaced.
         assert!(!should_replace_zero_default(true, true, false, "015", "5"));
         assert!(!should_replace_zero_default(true, true, false, "0.5", "5"));
-        assert!(!should_replace_zero_default(true, true, false, "250.00", "5"));
+        assert!(!should_replace_zero_default(
+            true, true, false, "250.00", "5"
+        ));
         // First edit already consumed, or field not numeric.
         assert!(!should_replace_zero_default(true, false, true, "1", "2"));
-        assert!(!should_replace_zero_default(false, true, false, "0.00", "5"));
+        assert!(!should_replace_zero_default(
+            false, true, false, "0.00", "5"
+        ));
         // Empty insertion (delete/backspace/IME unmark) never collapses the field.
         assert!(!should_replace_zero_default(true, true, false, "0.00", ""));
         // Ordinary text field with a long name.
-        assert!(!should_replace_zero_default(false, true, false, "A4 sheets", "5"));
+        assert!(!should_replace_zero_default(
+            false,
+            true,
+            false,
+            "A4 sheets",
+            "5"
+        ));
     }
 
     #[test]

@@ -19,25 +19,24 @@
 //! rather than duplicated. Everything sale-specific lives here.
 
 use gpui::{
-    div, prelude::*, px, App, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight,
-    MouseButton, MouseDownEvent, Render, Rgba, ScrollHandle, ScrollWheelEvent, SharedString,
-    Window,
+    App, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight, MouseButton, MouseDownEvent,
+    Render, Rgba, ScrollHandle, ScrollWheelEvent, SharedString, Window, div, prelude::*, px,
 };
+use jainam_inventory::party_save::{PartyIdentity, PartySavePlan, party_save_plan};
 use jainam_inventory::pricing::{
     self, BillAdjustmentInput, BillAmounts, GstInput, LineAmounts, LineInput, PriceError,
 };
-use jainam_inventory::party_save::{PartyIdentity, PartySavePlan, party_save_plan};
 use jainam_inventory::purchase_date as date;
 use jainam_inventory::purchase_document::{IdentityResolution, PartyDisplay, PurchaseAttribution};
 use jainam_inventory::sale_completion::{CompleteSaleBill, SalePaymentInput};
 use jainam_inventory::sale_document::{
-    capture_from_ui_snapshot, DiscountMode, PaymentMode, SaleCalculationSnapshot, SaleCapture,
+    DiscountMode, PaymentMode, SaleCalculationSnapshot, SaleCapture, capture_from_ui_snapshot,
 };
 use jainam_inventory::storage::{
     AuditActor, LocalStore, SaleSearchResult, SaveSaleCapture, StorageError,
 };
 use jainam_inventory::ui_drafts::{DraftError, DraftStore};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::time::Duration;
 use uuid::Uuid;
@@ -1726,7 +1725,7 @@ impl SaleEntryView {
     }
 
     fn validate_customer_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        use jainam_inventory::supplier_validation::{validate_contacts, ContactField};
+        use jainam_inventory::supplier_validation::{ContactField, validate_contacts};
         let result = validate_contacts(
             &self.customer.contact.read(cx).content(),
             &self.customer.gstin.read(cx).content(),
@@ -1832,11 +1831,7 @@ impl SaleEntryView {
             email.as_deref().unwrap_or(""),
             address.as_deref().unwrap_or(""),
         );
-        match party_save_plan(
-            self.customer_saved.as_ref(),
-            &current_identity,
-            &matches,
-        ) {
+        match party_save_plan(self.customer_saved.as_ref(), &current_identity, &matches) {
             PartySavePlan::AlreadySaved => {
                 self.customer_duplicate_confirmed = false;
                 self.pending_duplicate_customer = None;
@@ -3026,9 +3021,8 @@ impl SaleEntryView {
         }
         self.lines.retain(|line| line.seq != seq);
         self.autosave(cx);
-        self.status = format!(
-            "Removed line #{display_number} from the session draft. No stock was posted."
-        );
+        self.status =
+            format!("Removed line #{display_number} from the session draft. No stock was posted.");
         self.status_kind = StatusKind::Info;
         cx.notify();
     }
@@ -3226,8 +3220,7 @@ impl SaleEntryView {
                 .clone()
                 .unwrap_or_else(|| "local sale draft store unavailable".to_string());
             let display_number = self.display_line_number(seq).unwrap_or(seq as usize);
-            self.form_error =
-                Some(format!("Line #{display_number} was not updated: {detail}"));
+            self.form_error = Some(format!("Line #{display_number} was not updated: {detail}"));
             self.status = format!(
                 "Line #{display_number} was not updated: the local save failed ({detail}). The original line and your edits are both retained; nothing was posted."
             );
@@ -4398,11 +4391,7 @@ fn table_cell(text: impl Into<SharedString>, width: f32, ellipsis: bool) -> Div 
         .overflow_hidden()
         .whitespace_nowrap()
         .child(text);
-    if ellipsis {
-        cell.text_ellipsis()
-    } else {
-        cell
-    }
+    if ellipsis { cell.text_ellipsis() } else { cell }
 }
 
 #[cfg(test)]

@@ -249,7 +249,7 @@ fn v4_migrates_to_v5_preserving_parties_documents_stock_and_reopens() {
     }
 
     let store = database.open();
-    assert_eq!(store.schema_version().unwrap(), 7);
+    assert_eq!(store.schema_version().unwrap(), 8);
     let raw = database.raw();
     assert_eq!(
         scalar_i64(
@@ -282,7 +282,7 @@ fn v4_migrates_to_v5_preserving_parties_documents_stock_and_reopens() {
     drop(store);
 
     let store = database.open();
-    assert_eq!(store.schema_version().unwrap(), 7);
+    assert_eq!(store.schema_version().unwrap(), 8);
     assert_eq!(
         store.search_purchase_parties("Kept Supplier", 10).unwrap()[0].party_id,
         party_id
@@ -298,7 +298,16 @@ fn v4_migrates_to_v5_preserving_parties_documents_stock_and_reopens() {
 fn pending_queue_orders_all_kinds_and_filters_seen_and_conflicts() {
     let database = TempDb::new("queue");
     let mut store = database.open();
-    let document_id = Uuid::new_v4();
+    // The shared transport journal permits only one pending operation per
+    // source/document/revision. Four synthetic operations therefore use four
+    // documents; their enqueue order still exercises all kinds and the single
+    // global ordinal.
+    let document_ids = [
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    ];
     let command_ids = [
         Uuid::new_v4(),
         Uuid::new_v4(),
@@ -307,20 +316,22 @@ fn pending_queue_orders_all_kinds_and_filters_seen_and_conflicts() {
     ];
     {
         let raw = database.raw();
-        raw.execute(
-            "INSERT INTO purchase_documents
+        for document_id in document_ids {
+            raw.execute(
+                "INSERT INTO purchase_documents
                 (id, payment_mode, current_revision, created_at_ms, updated_at_ms)
              VALUES (?1, 'cash', 1, 1, 1)",
-            [document_id.to_string()],
-        )
-        .unwrap();
-        raw.execute(
-            "INSERT INTO purchase_document_revisions
+                [document_id.to_string()],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO purchase_document_revisions
                 (document_id, revision, capture_json, issues_json, saved_at_ms)
              VALUES (?1, 1, '{}', '[]', 1)",
-            [document_id.to_string()],
-        )
-        .unwrap();
+                [document_id.to_string()],
+            )
+            .unwrap();
+        }
         for (index, (kind, command_id)) in [
             ("create", command_ids[0]),
             ("edit", command_ids[1]),
@@ -330,6 +341,7 @@ fn pending_queue_orders_all_kinds_and_filters_seen_and_conflicts() {
         .into_iter()
         .enumerate()
         {
+            let document_id = document_ids[index];
             let payload = if kind.starts_with("complete") {
                 serde_json::json!({
                     "document_id": document_id,
@@ -834,7 +846,10 @@ fn applied_sale_completion_matches_facts_and_replay_is_noop() {
         (&receipt.total, &receipt.paid),
         (&"100".into(), &"100".into())
     );
-    assert_eq!(receipt.sale_number, "JBH/26-27/00001", "blank numbers auto-allocate");
+    assert_eq!(
+        receipt.sale_number, "JBH/26-27/00001",
+        "blank numbers auto-allocate"
+    );
 
     // Advance the target's own auto-number counter first: a locally allocated
     // number would be "2", so applying the origin's "1" proves the queued

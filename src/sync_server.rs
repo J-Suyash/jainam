@@ -1,7 +1,7 @@
 //! Master sync server: PIN authentication, append-only operation log, and the
 //! HTTP/JSON protocol. Business effects are applied through `LocalStore`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -23,10 +23,13 @@ use crate::storage::{LocalStore, StorageError};
 use crate::sync_protocol::{
     AcceptedOperation, ErrorResponse, LoginRequest, LoginResponse, MAX_BATCH, MAX_BODY_BYTES,
     MAX_OPERATION_BYTES, MAX_PULL_BYTES, PROTOCOL, PullResponse, PulledOperation, PushRequest,
-    PushResponse, RejectedOperation, StatusResponse, SyncOperation, SyncOrigin,
+    PushResponse, RejectedOperation, StatusResponse, SyncOperation, SyncOrigin, SyncPublication,
+    is_document_kind,
 };
 
-const STATE_SCHEMA: i64 = 2;
+const STATE_SCHEMA: i64 = 3;
+const STATE_V3_SCHEMA: &str =
+    include_str!("../migrations/sync_state/0003_canonical_operations.sql");
 const TOKEN_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 const PIN_ITERATIONS: u32 = 210_000;
 const MAX_FAILURES: i64 = 5;
@@ -39,6 +42,7 @@ pub enum ServerError {
     Json(serde_json::Error),
     Storage(StorageError),
     Invalid(String),
+    PeerUpgradeRequired(String),
     ForeignDatabase,
     FutureSchema(i64),
     Auth {
@@ -61,6 +65,10 @@ impl fmt::Display for ServerError {
             Self::Json(error) => write!(formatter, "JSON error: {error}"),
             Self::Storage(error) => write!(formatter, "inventory error: {error}"),
             Self::Invalid(message) => formatter.write_str(message),
+            Self::PeerUpgradeRequired(protocol) => write!(
+                formatter,
+                "peer upgrade required: this server requires {PROTOCOL}, not {protocol}"
+            ),
             Self::ForeignDatabase => {
                 formatter.write_str("state file is not a Jainam sync database")
             }
@@ -374,6 +382,7 @@ impl StateDb {
             user_id: user.id,
             login_name: user.login_name,
             display_name: user.display_name,
+            capabilities: Vec::new(),
         })
     }
 
@@ -435,48 +444,100 @@ impl StateDb {
         Ok(origin)
     }
 
-    fn operation(
-        &self,
-        op_id: Uuid,
-    ) -> Result<Option<(String, String, i64, Option<String>, Option<String>)>, ServerError> {
-        Ok(self
+    fn operation(&self, op_id: Uuid) -> Result<Option<PulledOperation>, ServerError> {
+        let row = self
             .connection
             .query_row(
-                "SELECT kind, payload_json, server_seq, base_hash, base_completed_hash
-                 FROM sync_operations WHERE op_id = ?1",
+                "SELECT server_seq, kind, base_hash, base_completed_hash, payload_json,
+                    origin_json, received_at_ms, operation_canonical, operation_hash,
+                    envelope_extensions_json FROM sync_operations WHERE op_id=?1",
                 [op_id.to_string()],
                 |row| {
                     Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, i64>(6)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, String>(8)?,
+                        row.get::<_, String>(9)?,
                     ))
                 },
             )
-            .optional()?)
+            .optional()?;
+        let Some((
+            server_seq,
+            kind,
+            base_hash,
+            base_completed_hash,
+            payload,
+            origin,
+            received_at_ms,
+            canonical,
+            hash,
+            extensions,
+        )) = row
+        else {
+            return Ok(None);
+        };
+        let envelope = PulledOperation {
+            server_seq,
+            op_id,
+            kind,
+            base_hash,
+            base_completed_hash,
+            payload: serde_json::from_str(&payload)?,
+            origin: serde_json::from_str::<StoredOrigin>(&origin)?.into(),
+            received_at_ms,
+            operation_hash: hash,
+            extensions: serde_json::from_str(&extensions)?,
+        };
+        let identity = envelope.operation().canonical_identity()?;
+        if envelope.server_seq <= 0
+            || identity.json != canonical
+            || identity.hash != envelope.operation_hash
+        {
+            return Err(ServerError::Invalid(
+                "stored operation canonical identity is inconsistent; recovery required".into(),
+            ));
+        }
+        Ok(Some(envelope))
     }
 
-    fn insert_operation(
-        &mut self,
-        op: &SyncOperation,
-        origin: &SyncOrigin,
-        now: i64,
-    ) -> Result<i64, ServerError> {
+    /// Publish the inventory-committed envelope, never retry-time metadata.
+    /// Log replay verifies ALL immutable fields, not only the operation body.
+    fn publish(&mut self, publication: &SyncPublication) -> Result<i64, ServerError> {
+        if let Some(existing) = self.operation(publication.operation.op_id)? {
+            if existing != publication.envelope(existing.server_seq)? {
+                return Err(ServerError::Invalid(
+                    "publication differs from its existing state-log envelope; recovery required"
+                        .into(),
+                ));
+            }
+            return Ok(existing.server_seq);
+        }
+        let op = &publication.operation;
         let payload = serde_json::to_string(&op.payload)?;
+        let identity = op.canonical_identity()?;
         self.connection.execute(
             "INSERT INTO sync_operations(op_id, kind, payload_json, base_hash,
-                 base_completed_hash, origin_json, received_at_ms)
-             VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                 base_completed_hash, origin_json, received_at_ms,
+                 operation_canonical, operation_hash, envelope_extensions_json)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
             params![
                 op.op_id.to_string(),
                 op.kind.as_str(),
                 payload,
                 op.base_hash,
                 op.base_completed_hash,
-                serde_json::to_string(&StoredOrigin::from(origin))?,
-                now
+                serde_json::to_string(&StoredOrigin::from(&publication.origin))?,
+                publication.received_at_ms,
+                identity.json,
+                identity.hash,
+                serde_json::to_string(&publication.extensions)?,
             ],
         )?;
         Ok(self.connection.last_insert_rowid())
@@ -490,7 +551,8 @@ impl StateDb {
         let limit = limit.clamp(1, MAX_BATCH) as i64;
         let mut statement = self.connection.prepare(
             "SELECT server_seq, op_id, kind, base_hash, base_completed_hash, payload_json,
-                    origin_json, received_at_ms
+                    origin_json, received_at_ms, operation_canonical, operation_hash,
+                    envelope_extensions_json
              FROM sync_operations WHERE server_seq > ?1 ORDER BY server_seq ASC LIMIT ?2",
         )?;
         let rows = statement.query_map(params![after, limit], |row| {
@@ -503,22 +565,34 @@ impl StateDb {
                 row.get::<_, String>(5)?,
                 row.get::<_, String>(6)?,
                 row.get::<_, i64>(7)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, String>(9)?,
+                row.get::<_, String>(10)?,
             ))
         })?;
         let mut operations = Vec::new();
         let mut next = after;
         let mut bytes = 0usize;
-        let mut more = false;
         for row in rows {
-            let (seq, op_id, kind, base_hash, base_completed_hash, payload, origin, received) =
-                row?;
-            let page_bytes = payload.len() + origin.len() + 256;
+            let (
+                seq,
+                op_id,
+                kind,
+                base_hash,
+                base_completed_hash,
+                payload,
+                origin,
+                received,
+                canonical,
+                hash,
+                extensions,
+            ) = row?;
+            let page_bytes = payload.len() + origin.len() + extensions.len() + 512;
             if !operations.is_empty() && bytes + page_bytes > MAX_PULL_BYTES {
-                more = true;
                 break;
             }
             bytes += page_bytes;
-            operations.push(PulledOperation {
+            let operation = PulledOperation {
                 server_seq: seq,
                 op_id: parse_uuid(op_id)?,
                 kind,
@@ -527,9 +601,23 @@ impl StateDb {
                 payload: serde_json::from_str(&payload)?,
                 origin: serde_json::from_str::<StoredOrigin>(&origin)?.into(),
                 received_at_ms: received,
-            });
+                operation_hash: hash,
+                extensions: serde_json::from_str(&extensions)?,
+            };
+            let identity = operation.operation().canonical_identity()?;
+            if identity.json != canonical || identity.hash != operation.operation_hash {
+                return Err(ServerError::Invalid(
+                    "stored operation canonical identity is inconsistent; recovery required".into(),
+                ));
+            }
+            operations.push(operation);
             next = next.max(seq);
         }
+        let more = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sync_operations WHERE server_seq > ?1)",
+            [next],
+            |row| row.get::<_, bool>(0),
+        )?;
         Ok((operations, next, more))
     }
 
@@ -655,6 +743,69 @@ fn migrate(connection: &mut Connection) -> Result<(), ServerError> {
             }
         }
     }
+    if version < 3 {
+        tx.execute_batch(STATE_V3_SCHEMA)?;
+    }
+    // Hash the stored envelope without rewriting a single legacy payload byte.
+    // Keyset one row at a time: migration memory is bounded by one historical
+    // envelope, not the entire accumulated log. Finish each SELECT before UPDATE.
+    let mut after = i64::MIN;
+    loop {
+        let row = tx
+            .query_row(
+                "SELECT server_seq, op_id, kind, payload_json, base_hash, base_completed_hash,
+                    operation_canonical, operation_hash
+             FROM sync_operations WHERE server_seq > ?1 ORDER BY server_seq LIMIT 1",
+                [after],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((sequence, op_id, kind, payload, base_hash, base_completed_hash, canonical, hash)) =
+            row
+        else {
+            break;
+        };
+        if sequence <= 0 {
+            return Err(ServerError::Invalid(
+                "stored server sequence must be positive; recovery required".into(),
+            ));
+        }
+        after = sequence;
+        let op = SyncOperation {
+            op_id: parse_uuid(op_id)?,
+            kind,
+            base_hash,
+            base_completed_hash,
+            payload: serde_json::from_str(&payload)?,
+        };
+        let identity = op.canonical_identity()?;
+        match (canonical, hash) {
+            (None, None) if version < 3 => {
+                tx.execute(
+                    "UPDATE sync_operations SET operation_canonical = ?2, operation_hash = ?3 WHERE op_id = ?1",
+                    params![op.op_id.to_string(), identity.json, identity.hash],
+                )?;
+            }
+            (Some(canonical), Some(hash))
+                if canonical == identity.json && hash == identity.hash => {}
+            _ => {
+                return Err(ServerError::Invalid(
+                    "stored operation identity is missing or changed; recovery required".into(),
+                ));
+            }
+        }
+    }
     tx.commit()?;
     Ok(())
 }
@@ -669,11 +820,29 @@ impl SyncServer {
     pub fn open(config: &ServerConfig) -> Result<Self, ServerError> {
         let inventory = LocalStore::open(&config.inventory_path)?;
         restrict_permissions(&config.inventory_path, false);
-        Ok(Self {
+        let mut server = Self {
             state: StateDb::open(&config.state_path)?,
             inventory,
             token_ttl_ms: config.token_ttl_ms,
-        })
+        };
+        server.drain_publications()?;
+        Ok(server)
+    }
+
+    /// Serialized by the server core mutex. Never ingest a later operation while
+    /// an earlier inventory commit is unpublished or lacks its delivery marker.
+    fn drain_publications(&mut self) -> Result<(), ServerError> {
+        loop {
+            let pending = self.inventory.pending_sync_publications(MAX_BATCH)?;
+            if pending.is_empty() {
+                return Ok(());
+            }
+            for publication in pending {
+                let sequence = self.state.publish(&publication)?;
+                self.inventory
+                    .mark_sync_published(&publication.operation, sequence)?;
+            }
+        }
     }
 
     pub fn add_user(&mut self, login: &str, display: &str, pin: &str) -> Result<Uuid, ServerError> {
@@ -701,6 +870,7 @@ impl SyncServer {
     }
 
     pub fn status(&self, origin: &SyncOrigin) -> Result<StatusResponse, ServerError> {
+        self.require_publications_drained()?;
         let (users, seq) = self.state.counts()?;
         Ok(StatusResponse {
             protocol: PROTOCOL.into(),
@@ -708,10 +878,12 @@ impl SyncServer {
             user_id: origin.user_id,
             device_id: origin.device_id,
             users,
+            capabilities: Vec::new(),
         })
     }
 
     pub fn apply(&mut self, op: SyncOperation, origin: SyncOrigin) -> Result<i64, ServerError> {
+        self.drain_publications()?;
         if op.op_id.is_nil() {
             return Err(ServerError::Conflict {
                 code: "invalid_operation".into(),
@@ -720,14 +892,20 @@ impl SyncServer {
                 current_completed_revision: None,
             });
         }
-        let payload = serde_json::to_string(&op.payload)?;
-        if let Some((kind, existing, seq, base, completed)) = self.state.operation(op.op_id)? {
-            return if kind == op.kind
-                && existing == payload
-                && base == op.base_hash
-                && completed == op.base_completed_hash
-            {
-                Ok(seq)
+        let identity = op.canonical_identity()?;
+        if let Some(existing) = self.state.operation(op.op_id)? {
+            self.inventory.verify_sync_publication(&existing)?;
+            if !existing.extensions.is_empty() {
+                return Err(ServerError::Conflict {
+                    code: "recovery_required".into(),
+                    message: "ordinary acknowledgement cannot discard an authoritative sidecar"
+                        .into(),
+                    current_revision: None,
+                    current_completed_revision: None,
+                });
+            }
+            return if existing.operation().canonical_identity()? == identity {
+                Ok(existing.server_seq)
             } else {
                 Err(ServerError::Conflict {
                     code: "command_reused".into(),
@@ -737,7 +915,18 @@ impl SyncServer {
                 })
             };
         }
-        match self.inventory.apply_sync_operation(&op, &origin) {
+        if !is_document_kind(&op.kind) {
+            return Err(ServerError::Conflict {
+                code: "capability_unavailable".into(),
+                message: "this transport checkpoint does not support commercial posting".into(),
+                current_revision: None,
+                current_completed_revision: None,
+            });
+        }
+        match self
+            .inventory
+            .stage_sync_publication(&op, &origin, now_ms())
+        {
             Ok(()) => {}
             Err(StorageError::StaleRevision {
                 current_revision, ..
@@ -764,9 +953,25 @@ impl SyncServer {
                 });
             }
             Err(StorageError::SyncConflict(message)) => {
+                if message.contains("recovery required") {
+                    return Err(ServerError::Conflict {
+                        code: "recovery_required".into(),
+                        message,
+                        current_revision: None,
+                        current_completed_revision: None,
+                    });
+                }
                 return Err(ServerError::Conflict {
                     code: "catalog_conflict".into(),
                     message,
+                    current_revision: None,
+                    current_completed_revision: None,
+                });
+            }
+            Err(StorageError::CommandReused { .. }) => {
+                return Err(ServerError::Conflict {
+                    code: "command_reused".into(),
+                    message: "operation id was already used with different content".into(),
                     current_revision: None,
                     current_completed_revision: None,
                 });
@@ -788,6 +993,12 @@ impl SyncServer {
                 });
             }
             Err(error) => {
+                if matches!(
+                    error,
+                    StorageError::Sqlite(_) | StorageError::CorruptDocument(_)
+                ) {
+                    return Err(ServerError::Storage(error));
+                }
                 return Err(ServerError::Conflict {
                     code: "invalid_operation".into(),
                     message: error.to_string(),
@@ -796,7 +1007,15 @@ impl SyncServer {
                 });
             }
         }
-        self.state.insert_operation(&op, &origin, now_ms())
+        self.drain_publications()?;
+        self.state
+            .operation(op.op_id)?
+            .map(|envelope| envelope.server_seq)
+            .ok_or_else(|| {
+                ServerError::Invalid(
+                    "committed publication has no state-log record; recovery required".into(),
+                )
+            })
     }
 
     pub fn push(
@@ -805,20 +1024,28 @@ impl SyncServer {
         origin: SyncOrigin,
     ) -> Result<PushResponse, ServerError> {
         if request.protocol != PROTOCOL {
-            return Err(ServerError::Invalid(format!(
-                "unsupported protocol {}",
-                request.protocol
-            )));
+            return Err(ServerError::PeerUpgradeRequired(request.protocol));
         }
         if request.operations.len() > MAX_BATCH {
             return Err(ServerError::Invalid(format!(
                 "at most {MAX_BATCH} operations per push"
             )));
         }
+        let mut ids = BTreeSet::new();
+        if request
+            .operations
+            .iter()
+            .any(|operation| !ids.insert(operation.op_id))
+        {
+            return Err(ServerError::Invalid(
+                "a push contains duplicate operation ids".into(),
+            ));
+        }
         let mut accepted = Vec::new();
         let mut conflicts = Vec::new();
         for operation in request.operations {
             let op_id = operation.op_id;
+            let operation_hash = operation.canonical_identity()?.hash;
             if serde_json::to_vec(&operation.payload)
                 .map(|value| value.len() > MAX_OPERATION_BYTES)
                 .unwrap_or(true)
@@ -833,7 +1060,12 @@ impl SyncServer {
                 continue;
             }
             match self.apply(operation, origin.clone()) {
-                Ok(server_seq) => accepted.push(AcceptedOperation { op_id, server_seq }),
+                Ok(server_seq) => accepted.push(AcceptedOperation {
+                    op_id,
+                    server_seq,
+                    operation_hash,
+                    extensions: BTreeMap::new(),
+                }),
                 Err(ServerError::Conflict {
                     code,
                     message,
@@ -867,6 +1099,12 @@ impl SyncServer {
     }
 
     pub fn pull(&self, after: i64, limit: usize) -> Result<PullResponse, ServerError> {
+        self.require_publications_drained()?;
+        if after < 0 {
+            return Err(ServerError::Invalid(
+                "pull cursor must not be negative".into(),
+            ));
+        }
         let (operations, next_seq, more) = self.state.pull(after, limit)?;
         Ok(PullResponse {
             protocol: PROTOCOL.into(),
@@ -874,6 +1112,18 @@ impl SyncServer {
             next_seq,
             more,
         })
+    }
+
+    fn require_publications_drained(&self) -> Result<(), ServerError> {
+        if !self.inventory.pending_sync_publications(1)?.is_empty() {
+            return Err(ServerError::Conflict {
+                code: "recovery_required".into(),
+                message: "an inventory publication is pending; retry/reopen before service".into(),
+                current_revision: None,
+                current_completed_revision: None,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -1084,7 +1334,14 @@ fn route(server: &Arc<Mutex<SyncServer>>, request: &HttpRequest) -> (u16, Value)
             .unwrap_or(Value::Null),
         );
     }
-    if request.method == "POST" && path == "/v1/login" {
+    if path.starts_with("/v1/") {
+        return error_response(
+            426,
+            "peer_upgrade_required",
+            format!("upgrade all counters: this server requires {PROTOCOL}"),
+        );
+    }
+    if request.method == "POST" && path == "/v2/login" {
         let login: LoginRequest = match serde_json::from_slice(&request.body) {
             Ok(value) => value,
             Err(error) => return error_response(400, "invalid_request", error.to_string()),
@@ -1114,27 +1371,33 @@ fn route(server: &Arc<Mutex<SyncServer>>, request: &HttpRequest) -> (u16, Value)
         }
     };
     match (request.method.as_str(), path) {
-        ("GET", "/v1/status") => {
-            let core = lock_server(server);
+        ("GET", "/v2/status") => {
+            let mut core = lock_server(server);
+            if let Err(error) = core.drain_publications() {
+                return server_error(error);
+            }
             match core.status(&origin) {
                 Ok(response) => (200, serde_json::to_value(response).unwrap_or(Value::Null)),
                 Err(error) => server_error(error),
             }
         }
-        ("GET", "/v1/pull") => {
+        ("GET", "/v2/pull") => {
             let after = query_value(query, "after")
                 .and_then(|value| value.parse::<i64>().ok())
                 .unwrap_or(0);
             let limit = query_value(query, "limit")
                 .and_then(|value| value.parse::<usize>().ok())
                 .unwrap_or(MAX_BATCH);
-            let core = lock_server(server);
+            let mut core = lock_server(server);
+            if let Err(error) = core.drain_publications() {
+                return server_error(error);
+            }
             match core.pull(after, limit) {
                 Ok(response) => (200, serde_json::to_value(response).unwrap_or(Value::Null)),
                 Err(error) => server_error(error),
             }
         }
-        ("POST", "/v1/push") => {
+        ("POST", "/v2/push") => {
             let push: PushRequest = match serde_json::from_slice(&request.body) {
                 Ok(value) => value,
                 Err(error) => return error_response(400, "invalid_request", error.to_string()),
@@ -1156,6 +1419,11 @@ fn server_error(error: ServerError) -> (u16, Value) {
             error_response(status, code, message)
         }
         ServerError::Invalid(message) => error_response(400, "invalid_request", message),
+        ServerError::PeerUpgradeRequired(protocol) => error_response(
+            426,
+            "peer_upgrade_required",
+            format!("this server requires {PROTOCOL}, not {protocol}"),
+        ),
         ServerError::Conflict { code, message, .. } => error_response(409, &code, message),
         other => error_response(500, "server_error", other.to_string()),
     }
@@ -1177,6 +1445,7 @@ fn write_response(stream: &mut TcpStream, status: u16, body: &Value) -> Result<(
         404 => "Not Found",
         409 => "Conflict",
         413 => "Payload Too Large",
+        426 => "Upgrade Required",
         429 => "Too Many Requests",
         503 => "Service Unavailable",
         _ => "Error",

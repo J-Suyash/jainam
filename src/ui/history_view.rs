@@ -65,6 +65,7 @@ use jainam_inventory::storage::{
 use uuid::Uuid;
 
 use super::bill_actions::{FocusNext, FocusPrev};
+use super::return_entry::DraftKind;
 use super::text_input::TextInput;
 use super::theme;
 
@@ -75,6 +76,7 @@ const PREFETCH_ROWS: usize = 10;
 
 type OpenDocumentHandler =
     Rc<dyn Fn(HistoryDocumentKind, Uuid, &mut Window, &mut Context<HistoryView>)>;
+type AdjustmentHandler = Rc<dyn Fn(DraftKind, Uuid, i64, &mut Window, &mut Context<HistoryView>)>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StatusKind {
@@ -238,6 +240,10 @@ pub struct HistoryView {
     status_text: String,
     status_kind: StatusKind,
     open_document: Option<OpenDocumentHandler>,
+    adjustment_handler: Option<AdjustmentHandler>,
+    query_generation: u64,
+    observed_query: String,
+    suggestions_open: bool,
 }
 
 impl HistoryView {
@@ -267,12 +273,18 @@ impl HistoryView {
                     .to_string(),
             status_kind: StatusKind::Info,
             open_document: None,
+            adjustment_handler: None,
+            query_generation: 0,
+            observed_query: String::new(),
+            suggestions_open: false,
         }
     }
 
     /// Read the stored tabs and load the All tab's first page. Called once by
     /// the shell after the entity exists. Activation refreshes both again.
     pub fn install(&mut self, cx: &mut Context<Self>) {
+        cx.observe(&self.query, |this, _, cx| this.refresh_live_query(cx))
+            .detach();
         if let Err(message) = self.reload_tabs() {
             self.set_status(message, StatusKind::Warning);
         }
@@ -328,6 +340,12 @@ impl HistoryView {
     /// a missing handler leaves row clicks inert with a visible explanation.
     pub fn set_open_document_handler(&mut self, handler: OpenDocumentHandler) {
         self.open_document = Some(handler);
+    }
+
+    /// Install the shell-owned adjustment-draft callback. This page supplies
+    /// only the selected completed revision; it never posts or mutates bills.
+    pub(crate) fn set_adjustment_handler(&mut self, handler: AdjustmentHandler) {
+        self.adjustment_handler = Some(handler);
     }
 
     fn set_status(&mut self, text: impl Into<String>, kind: StatusKind) {
@@ -443,6 +461,8 @@ impl HistoryView {
             .map(date::display_for_raw)
             .unwrap_or_default();
         let query = filter.query.clone().unwrap_or_default();
+        self.observed_query = query.trim().to_string();
+        self.suggestions_open = false;
         self.from
             .update(cx, |input, cx| input.set_content(from, cx));
         self.to.update(cx, |input, cx| input.set_content(to, cx));
@@ -497,6 +517,7 @@ impl HistoryView {
     }
 
     fn refresh_rows(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        self.query_generation = self.query_generation.wrapping_add(1);
         self.rows.clear();
         self.has_more = false;
         self.scroll.scroll_to_item(0);
@@ -547,12 +568,16 @@ impl HistoryView {
             return;
         }
         self.load_scheduled = true;
+        let generation = self.query_generation;
         cx.spawn(async move |weak, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(40))
                 .await;
             weak.update(cx, |this, cx| {
                 this.load_scheduled = false;
+                if this.query_generation != generation {
+                    return;
+                }
                 if !this.has_more || this.rows.is_empty() {
                     return;
                 }
@@ -564,6 +589,26 @@ impl HistoryView {
             .ok();
         })
         .detach();
+    }
+
+    fn refresh_live_query(&mut self, cx: &mut Context<Self>) {
+        let query = self.query.read(cx).content().trim().to_string();
+        // TextInput also notifies for caret/selection edits. Do not turn those
+        // into database queries or pagination resets.
+        if self.observed_query == query {
+            return;
+        }
+        self.observed_query = query.clone();
+        self.suggestions_open = !query.is_empty();
+        self.applied.query = (!query.is_empty()).then_some(query);
+        match self.refresh_rows(cx) {
+            Ok(()) => self.set_status(
+                format!("{} matching bill(s).", self.rows.len()),
+                StatusKind::Info,
+            ),
+            Err(message) => self.set_status(message, StatusKind::Error),
+        }
+        cx.notify();
     }
 
     fn build_filter(&self, cx: &Context<Self>) -> Result<HistoryFilter, String> {
@@ -870,6 +915,25 @@ impl HistoryView {
         handler(kind, document_id, window, cx);
     }
 
+    fn activate_adjustment(
+        &mut self,
+        kind: DraftKind,
+        document_id: Uuid,
+        revision: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(handler) = self.adjustment_handler.clone() {
+            handler(kind, document_id, revision, window, cx);
+        } else {
+            self.set_status(
+                "Adjustment drafts are not connected in this shell yet.",
+                StatusKind::Warning,
+            );
+            cx.notify();
+        }
+    }
+
     fn on_focus_next(&mut self, _: &FocusNext, window: &mut Window, _: &mut Context<Self>) {
         window.focus_next();
     }
@@ -1084,7 +1148,16 @@ impl HistoryView {
                     .gap_2()
                     .child(field("From date", self.from.clone(), 118.))
                     .child(field("To date", self.to.clone(), 118.))
-                    .child(field("Bill number or party", self.query.clone(), 260.))
+                    .child(
+                        div()
+                            .w(px(260.))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(caption("Bill, party or phone"))
+                            .child(self.query.clone())
+                            .children(self.render_suggestions(cx)),
+                    )
                     .child(action_button(
                         "Apply filter",
                         true,
@@ -1105,7 +1178,7 @@ impl HistoryView {
                     .text_size(px(9.5))
                     .text_color(theme::ink_muted())
                     .child(
-                        "Filter edits are staged until Apply filter. Payment method matches bills that have at least one active payment in that method; bills with no payment match only All. The sale fiscal period restricts sale bills only; select Sales under Kind for a pure period view. Unrecognised dates are reported, never guessed.",
+                         "Search updates as you type. Apply other filters; fiscal period affects sales only.",
                     ),
             )
     }
@@ -1166,6 +1239,7 @@ impl HistoryView {
             .child(header_cell("Total", MONEY_WIDTH))
             .child(header_cell("Paid", MONEY_WIDTH))
             .child(header_cell("Balance", MONEY_WIDTH))
+            .child(header_cell("Actions", 170.))
     }
 
     fn render_rows(&self, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -1205,7 +1279,7 @@ impl HistoryView {
         } else {
             theme::warning()
         };
-        div()
+        let mut rendered = div()
             .id(SharedString::from(format!("history-row-{document_id}")))
             .flex()
             .items_center()
@@ -1248,7 +1322,133 @@ impl HistoryView {
                 MONEY_WIDTH,
                 false,
                 None,
-            ))
+            ));
+        let actions = if status_label(&row.status) == "Completed" {
+            if let Some(revision) = row.current_completed_revision {
+                let mut actions = div().w(px(170.)).flex().items_center().gap_1();
+                let return_kind = match kind {
+                    HistoryDocumentKind::Purchase => Some(DraftKind::PurchaseReturn),
+                    HistoryDocumentKind::Sale => Some(DraftKind::SalesReturn),
+                };
+                if let Some(draft_kind) = return_kind {
+                    actions = actions.child(self.adjustment_button(
+                        "Return draft",
+                        draft_kind,
+                        document_id,
+                        revision,
+                        cx,
+                    ));
+                }
+                if kind == HistoryDocumentKind::Sale {
+                    actions = actions.child(self.adjustment_button(
+                        "Credit note",
+                        DraftKind::CustomerCredit,
+                        document_id,
+                        revision,
+                        cx,
+                    ));
+                }
+                Some(actions)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(actions) = actions {
+            rendered = rendered.child(actions);
+        } else {
+            rendered = rendered.child(div().w(px(170.)));
+        }
+        rendered
+    }
+
+    fn adjustment_button(
+        &self,
+        label: &'static str,
+        draft_kind: DraftKind,
+        document_id: Uuid,
+        revision: i64,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        div()
+            .id(SharedString::from(format!(
+                "history-adjust-{}-{label}",
+                document_id
+            )))
+            .flex()
+            .items_center()
+            .justify_center()
+            .h(px(21.))
+            .px_2()
+            .rounded_sm()
+            .border_1()
+            .border_color(theme::border())
+            .bg(theme::panel())
+            .text_size(px(9.))
+            .text_color(theme::ink_soft())
+            .cursor_pointer()
+            .hover(|this| this.bg(theme::accent_soft()))
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                this.activate_adjustment(draft_kind, document_id, revision, window, cx);
+            }))
+            .child(label)
+    }
+
+    fn render_suggestions(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let query = self.query.read(cx).content().trim().to_string();
+        if !self.suggestions_open || query.is_empty() || self.rows.is_empty() {
+            return None;
+        }
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .bg(theme::panel())
+            .border_1()
+            .border_color(theme::border())
+            .rounded_sm();
+        for row in self.rows.iter().take(4) {
+            let id = row.document_id;
+            let generation = self.query_generation;
+            let label = format!(
+                "{}  ·  {}",
+                non_blank(&row.number),
+                row.party_name
+                    .as_deref()
+                    .map(non_blank)
+                    .unwrap_or_else(|| "—".to_string())
+            );
+            let query_value = if row.number.trim().is_empty() {
+                row.party_name.clone().unwrap_or_default()
+            } else {
+                row.number.clone()
+            };
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("history-suggestion-{id}")))
+                    .flex()
+                    .items_center()
+                    .h(px(25.))
+                    .px_2()
+                    .text_size(px(9.5))
+                    .text_color(theme::ink_soft())
+                    .cursor_pointer()
+                    .hover(|this| this.bg(theme::panel_alt()))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                        if this.query_generation != generation {
+                            return;
+                        }
+                        this.query
+                            .update(cx, |input, cx| input.set_content(query_value.clone(), cx));
+                        this.refresh_live_query(cx);
+                        this.suggestions_open = false;
+                        cx.notify();
+                    }))
+                    .child(label),
+            );
+        }
+        Some(list)
     }
 
     fn render_status(&self) -> Div {

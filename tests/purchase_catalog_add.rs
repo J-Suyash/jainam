@@ -249,6 +249,91 @@ fn item_search_matches_group_and_preserves_duplicate_barcodes() {
 }
 
 #[test]
+fn multi_term_item_suggestions_match_distinct_words_not_one_word_twice() {
+    let mut store = LocalStore::in_memory().unwrap();
+    let device = register(&mut store);
+    let item = store
+        .create_purchase_item_on_add(add_request(
+            device,
+            "MTG ENGLISH OLYMPIAD",
+            None,
+            Some("MTG-EO-01"),
+        ))
+        .unwrap();
+
+    assert!(store.search_purchase_items("MTG M", 12).unwrap().is_empty());
+    assert_eq!(
+        store.search_purchase_items("MTG E", 12).unwrap()[0].item_id,
+        item.item_id
+    );
+    assert_eq!(
+        store.search_purchase_items("MTG O", 12).unwrap()[0].item_id,
+        item.item_id
+    );
+    // A one-word query remains a useful substring search.
+    assert_eq!(
+        store.search_purchase_items("GLISH", 12).unwrap()[0].item_id,
+        item.item_id
+    );
+
+    let maths = store
+        .create_purchase_item_on_add(add_request(
+            device,
+            "MTG MATHS",
+            Some("School-Books"),
+            Some("MATHS-01"),
+        ))
+        .unwrap();
+    assert_eq!(
+        store.search_purchase_items("MTG M", 12).unwrap()[0].item_id,
+        maths.item_id
+    );
+    assert_eq!(
+        store.search_purchase_items("MTG S", 12).unwrap()[0].item_id,
+        maths.item_id,
+        "punctuation separates searchable words"
+    );
+    assert_eq!(
+        store.search_purchase_items("school books", 12).unwrap()[0].item_id,
+        maths.item_id,
+        "punctuation in group names separates searchable words"
+    );
+}
+
+#[test]
+fn item_search_does_not_cut_off_candidates_before_distinct_prefix_filtering() {
+    let database = TempDb::new();
+    let mut store = LocalStore::open(database.path()).unwrap();
+    let _device = register(&mut store);
+    {
+        let raw = database.raw();
+        for index in 0..2_050 {
+            raw.execute(
+                "INSERT INTO items (id, name, barcode, is_active, revision, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, 1, 1, 1, 1)",
+                rusqlite::params![
+                    Uuid::new_v4().to_string(),
+                    format!("MTG ENGLISH OLYMPIAD {index:04}"),
+                    format!("MTG-EO-{index:04}"),
+                ],
+            )
+            .unwrap();
+        }
+    }
+    let wanted = store
+        .create_purchase_item_on_add(add_request(
+            _device,
+            "MTG MATHS",
+            None,
+            Some("MTG-MATHS-01"),
+        ))
+        .unwrap();
+    let results = store.search_purchase_items("MTG M", 1).unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].item_id, wanted.item_id);
+}
+
+#[test]
 fn catalog_search_never_writes_or_creates_masters() {
     let mut store = LocalStore::in_memory().unwrap();
     let document_id = Uuid::new_v4();
@@ -511,7 +596,7 @@ fn generated_barcode_formatting_stays_in_range() {
 fn v3_contains_only_the_item_command_table() {
     let database = TempDb::new();
     let store = LocalStore::open(database.path()).expect("fresh database should initialize");
-    assert_eq!(store.schema_version().unwrap(), 7);
+    assert_eq!(store.schema_version().unwrap(), 8);
     let raw = database.raw();
     assert_eq!(
         scalar_i64(
@@ -553,7 +638,7 @@ fn unstamped_v1_v2_and_stamped_v2_migrate_to_v3_preserving_rows() {
         .unwrap();
     }
     let store = LocalStore::open(v1.path()).expect("unstamped v1 must migrate");
-    assert_eq!(store.schema_version().unwrap(), 7);
+    assert_eq!(store.schema_version().unwrap(), 8);
     assert_eq!(
         scalar_i64(
             &v1.raw(),
@@ -575,7 +660,7 @@ fn unstamped_v1_v2_and_stamped_v2_migrate_to_v3_preserving_rows() {
         );
     }
     let store = LocalStore::open(v2.path()).expect("unstamped v2 must migrate");
-    assert_eq!(store.schema_version().unwrap(), 7);
+    assert_eq!(store.schema_version().unwrap(), 8);
 
     // Stamped v2 upgrades to v3.
     let stamped = TempDb::new();
@@ -586,7 +671,7 @@ fn unstamped_v1_v2_and_stamped_v2_migrate_to_v3_preserving_rows() {
         raw.execute_batch("PRAGMA user_version = 2;").unwrap();
     }
     let store = LocalStore::open(stamped.path()).expect("stamped v2 must migrate");
-    assert_eq!(store.schema_version().unwrap(), 7);
+    assert_eq!(store.schema_version().unwrap(), 8);
 }
 
 #[test]

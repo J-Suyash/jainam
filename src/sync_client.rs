@@ -4,6 +4,7 @@
 //! use a trusted LAN or terminate TLS with a reverse proxy; an `https://` URL is
 //! rejected rather than silently downgraded.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -17,7 +18,8 @@ use uuid::Uuid;
 use crate::storage::{LocalStore, StorageError};
 use crate::sync_protocol::{
     ErrorResponse, LoginRequest, LoginResponse, MAX_BATCH, MAX_BODY_BYTES, MAX_PUSH_BYTES,
-    PROTOCOL, PullResponse, PushRequest, PushResponse, StatusResponse, SyncOperation, SyncOrigin,
+    PROTOCOL, PULL_CONFLICT_SCHEMA, PullResponse, PulledConflictEnvelope, PushRequest,
+    PushResponse, StatusResponse, SyncOperation, is_document_kind,
 };
 
 #[derive(Debug)]
@@ -240,7 +242,7 @@ impl SyncClient {
             device_name: self.device_name.clone(),
         })?;
         let (_, response): (u16, LoginResponse) =
-            http_json("POST", &self.endpoint, "/v1/login", None, Some(&body))?;
+            http_json("POST", &self.endpoint, "/v2/login", None, Some(&body))?;
         if response.protocol != PROTOCOL {
             return Err(SyncError::Protocol(format!(
                 "server speaks {} but this client speaks {PROTOCOL}",
@@ -273,15 +275,25 @@ impl SyncClient {
                 "at most {MAX_BATCH} operations may be pushed at once"
             )));
         }
-        let body = serde_json::to_value(PushRequest {
+        let mut ids = BTreeSet::new();
+        if operations
+            .iter()
+            .any(|operation| !ids.insert(operation.op_id))
+        {
+            return Err(SyncError::Protocol(
+                "a push contains duplicate operation ids".into(),
+            ));
+        }
+        let request = PushRequest {
             protocol: PROTOCOL.into(),
             operations,
-        })?;
+        };
+        let body = serde_json::to_value(&request)?;
         let token = self.auth_token()?.to_string();
         let (_, response): (u16, PushResponse) = http_json(
             "POST",
             &self.endpoint,
-            "/v1/push",
+            "/v2/push",
             Some(&token),
             Some(&body),
         )?;
@@ -291,13 +303,19 @@ impl SyncClient {
                 response.protocol
             )));
         }
+        validate_push_response(&request.operations, &response)?;
         Ok(response)
     }
 
     pub fn pull(&mut self, after: i64) -> Result<PullResponse, SyncError> {
         let token = self.auth_token()?.to_string();
-        let path = format!("/v1/pull?after={after}&limit={MAX_BATCH}");
-        let (_, mut response): (u16, PullResponse) =
+        if after < 0 {
+            return Err(SyncError::Protocol(
+                "sync cursor must not be negative".into(),
+            ));
+        }
+        let path = format!("/v2/pull?after={after}&limit={MAX_BATCH}");
+        let (_, response): (u16, PullResponse) =
             http_json("GET", &self.endpoint, &path, Some(&token), None)?;
         if response.protocol != PROTOCOL {
             return Err(SyncError::Protocol(format!(
@@ -310,16 +328,14 @@ impl SyncClient {
                 "server returned too many operations".into(),
             ));
         }
-        if let Some(last) = response.operations.last() {
-            response.next_seq = response.next_seq.max(last.server_seq);
-        }
+        validate_pull_response(after, &response)?;
         Ok(response)
     }
 
     pub fn status(&mut self) -> Result<StatusResponse, SyncError> {
         let token = self.auth_token()?.to_string();
         let (_, response): (u16, StatusResponse) =
-            http_json("GET", &self.endpoint, "/v1/status", Some(&token), None)?;
+            http_json("GET", &self.endpoint, "/v2/status", Some(&token), None)?;
         if response.protocol != PROTOCOL {
             return Err(SyncError::Protocol(format!(
                 "server speaks {} but this client speaks {PROTOCOL}",
@@ -328,6 +344,74 @@ impl SyncClient {
         }
         Ok(response)
     }
+}
+
+fn validate_push_response(
+    sent: &[SyncOperation],
+    response: &PushResponse,
+) -> Result<(), SyncError> {
+    let mut results = BTreeSet::new();
+    let mut sent_ids = BTreeSet::new();
+    if response.server_seq < 0 {
+        return Err(SyncError::Protocol(
+            "server returned a negative sequence".into(),
+        ));
+    }
+    for operation in sent {
+        sent_ids.insert(operation.op_id);
+    }
+    for result in &response.accepted {
+        let Some(operation) = sent
+            .iter()
+            .find(|operation| operation.op_id == result.op_id)
+        else {
+            return Err(SyncError::Protocol(
+                "server accepted an operation that was not pushed".into(),
+            ));
+        };
+        if result.server_seq <= 0
+            || result.server_seq > response.server_seq
+            || !results.insert(result.op_id)
+            || operation.canonical_identity()?.hash != result.operation_hash
+            || !result.extensions.is_empty()
+        {
+            return Err(SyncError::Protocol(
+                "server returned an invalid or unsupported acceptance envelope".into(),
+            ));
+        }
+    }
+    for result in &response.conflicts {
+        if !sent_ids.contains(&result.op_id) || !results.insert(result.op_id) {
+            return Err(SyncError::Protocol(
+                "server returned duplicate or unsolicited push results".into(),
+            ));
+        }
+    }
+    if results != sent_ids {
+        return Err(SyncError::Protocol(
+            "server did not report a result for every pushed operation".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_pull_response(after: i64, response: &PullResponse) -> Result<(), SyncError> {
+    let mut previous = after;
+    let mut ids = BTreeSet::new();
+    for operation in &response.operations {
+        if operation.server_seq <= previous || !ids.insert(operation.op_id) {
+            return Err(SyncError::Protocol(
+                "server returned an unordered or duplicate operation stream".into(),
+            ));
+        }
+        previous = operation.server_seq;
+    }
+    if response.next_seq != previous || (response.more && response.operations.is_empty()) {
+        return Err(SyncError::Protocol(
+            "server returned an invalid pull cursor".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Result of one replication run.
@@ -341,15 +425,18 @@ pub struct SyncRunSummary {
 
 /// Push local pending operations, then pull and apply server operations.
 ///
-/// Every applied/pushed operation is marked seen; conflicts are stored and do
-/// not delete local input. Pulled operations that fail to apply are recorded and
-/// the cursor advances so unrelated documents can still replicate.
+/// Full pages and received progress commit before projection work. The summary
+/// cursor is APPLIED progress: it never passes a pending dependency. Unrelated
+/// records may apply behind that gap. Unsupported records stay durable and cause
+/// an explicit upgrade/protocol error, never a successful financial import.
 pub fn run_sync(
     store: &mut LocalStore,
     client: &mut SyncClient,
 ) -> Result<SyncRunSummary, SyncError> {
+    let initial_inbox = store.retry_sync_inbox()?;
     let mut summary = SyncRunSummary {
-        cursor: store.sync_cursor()?,
+        pulled: initial_inbox.applied,
+        cursor: initial_inbox.progress.applied,
         ..SyncRunSummary::default()
     };
 
@@ -377,14 +464,29 @@ pub fn run_sync(
         let mut pending = pending;
         pending.truncate(operations.len());
         let response = client.push(operations)?;
-        let mut accepted = Vec::new();
+        let mut accepted_operations = Vec::new();
         let mut transient = None;
         for item in &response.accepted {
-            accepted.push((item.op_id, item.server_seq));
+            let Some(row) = pending.iter().find(|row| row.op_id == item.op_id) else {
+                return Err(SyncError::Protocol(
+                    "server accepted an operation that was not pushed".into(),
+                ));
+            };
+            let operation = SyncOperation {
+                op_id: row.op_id,
+                kind: row.kind.clone(),
+                base_hash: row.base_hash.clone(),
+                base_completed_hash: row.base_completed_hash.clone(),
+                payload: serde_json::from_str(&row.payload_json)?,
+            };
+            accepted_operations.push((operation, item.server_seq));
             summary.pushed += 1;
         }
         for conflict in &response.conflicts {
-            if conflict.code == "busy" || conflict.code == "server_error" {
+            if conflict.code == "busy"
+                || conflict.code == "server_error"
+                || conflict.code == "recovery_required"
+            {
                 transient = Some(format!("{}: {}", conflict.code, conflict.message));
                 continue;
             }
@@ -413,96 +515,40 @@ pub fn run_sync(
             })?;
             summary.conflicts += 1;
         }
-        store.mark_sync_accepted(&accepted)?;
-        if accepted.len() + response.conflicts.len() != pending.len() {
-            return Err(SyncError::Protocol(
-                "server did not report a result for every pushed operation".into(),
-            ));
-        }
+        store.mark_sync_operations_accepted(&accepted_operations)?;
         if let Some(message) = transient {
             return Err(SyncError::Protocol(format!(
                 "server temporarily unavailable for some operations ({message}); retry later"
             )));
         }
-        if accepted.is_empty() && response.conflicts.is_empty() {
+        if accepted_operations.is_empty() && response.conflicts.is_empty() {
             return Err(SyncError::Protocol(
                 "server returned no result for the pushed operations".into(),
             ));
         }
-        if response.conflicts.is_empty() {
-            continue;
-        }
-        // Conflicted rows are excluded on the next query; this prevents a loop.
-        if response.accepted.is_empty() && pending.len() == response.conflicts.len() {
-            break;
-        }
+        // Durable quarantines exclude these rows on the next scheduling pass;
+        // continue so unrelated work beyond this batch can still be delivered.
     }
 
+    let mut received = store.sync_transport_progress()?.received;
+    let mut final_inbox = initial_inbox;
     loop {
-        let response = client.pull(summary.cursor)?;
-        if response.operations.is_empty() {
-            break;
-        }
-        for operation in response.operations {
-            match store.apply_sync_operation(
-                &SyncOperation {
-                    op_id: operation.op_id,
-                    kind: operation.kind.clone(),
-                    base_hash: operation.base_hash.clone(),
-                    base_completed_hash: operation.base_completed_hash.clone(),
-                    payload: operation.payload.clone(),
-                },
-                &operation.origin,
-            ) {
-                Ok(()) => {
-                    store.mark_sync_accepted(&[(operation.op_id, operation.server_seq)])?;
-                    summary.pulled += 1;
-                    summary.cursor = summary.cursor.max(operation.server_seq);
-                }
-                Err(StorageError::Busy) => {
-                    return Err(SyncError::Storage(StorageError::Busy));
-                }
-                Err(error) => {
-                    store.record_sync_conflict(&crate::storage::SyncConflictRecord {
-                        op_id: operation.op_id,
-                        kind: operation.kind.clone(),
-                        payload_json: serde_json::to_string(&serde_json::json!({
-                            "operation": {
-                                "op_id": operation.op_id,
-                                "kind": operation.kind,
-                                "payload": operation.payload,
-                            },
-                            "origin": operation.origin,
-                            "server_seq": operation.server_seq,
-                        }))?,
-                        reason: error.to_string(),
-                        created_at_ms: now_ms(),
-                        document_id: operation_document_id(&operation.payload),
-                        current_revision: match &error {
-                            StorageError::StaleRevision {
-                                current_revision, ..
-                            } => Some(*current_revision),
-                            _ => None,
-                        },
-                        current_completed_revision: match &error {
-                            StorageError::StaleCompletion {
-                                current_completed_revision,
-                                ..
-                            } => Some(*current_completed_revision),
-                            _ => None,
-                        },
-                    })?;
-                    summary.conflicts += 1;
-                    summary.cursor = summary.cursor.max(operation.server_seq);
-                }
-            }
-        }
-        store.set_sync_cursor(summary.cursor)?;
+        let response = client.pull(received)?;
+        store.receive_sync_page(received, &response)?;
+        let inbox = store.retry_sync_inbox()?;
+        summary.pulled += inbox.applied;
+        summary.cursor = inbox.progress.applied;
+        received = inbox.progress.received;
+        final_inbox.pending = inbox.pending;
+        final_inbox.unsupported_or_invalid = inbox.unsupported_or_invalid;
         if !response.more {
             break;
         }
     }
-    store.set_sync_cursor(summary.cursor)?;
+    summary.conflicts += final_inbox.pending;
+    if final_inbox.unsupported_or_invalid > 0 {
+        return Err(SyncError::Protocol("durably received records have an invalid hash or unsupported kind/sidecar; applied progress is blocked, upgrade/recovery required".into()));
+    }
     Ok(summary)
 }
 
@@ -511,46 +557,66 @@ pub fn run_sync(
 /// Push-side conflicts contain only the local request and cannot be applied
 /// until the user reviews them; they are skipped. Pulled conflicts contain the
 /// original operation and origin, so they can be re-applied after local data is
-/// reconciled.
+/// reconciled. Lossy pre-v2 wrappers and unsupported sidecars are retained but
+/// skipped, never reconstructed from current document state.
 pub fn retry_conflicts(store: &mut LocalStore) -> Result<(usize, usize), SyncError> {
-    let mut applied = 0usize;
+    let inbox = store.retry_sync_inbox()?;
+    let mut applied = inbox.applied;
     let mut skipped = 0usize;
+    let mut inbox_ids = BTreeSet::new();
+    let mut after = 0;
+    loop {
+        let records = store.sync_inbox_records(after, MAX_BATCH)?;
+        if records.is_empty() {
+            break;
+        }
+        for record in records {
+            after = record.envelope.server_seq;
+            inbox_ids.insert(record.envelope.op_id);
+        }
+    }
     for conflict in store.sync_conflicts()? {
+        if inbox_ids.contains(&conflict.op_id) {
+            skipped += 1;
+            continue;
+        }
         let Ok(value) = serde_json::from_str::<Value>(&conflict.payload_json) else {
             skipped += 1;
             continue;
         };
-        let (Some(operation), Some(origin)) = (value.get("operation"), value.get("origin")) else {
+        let envelope = if value.get("schema").and_then(Value::as_str) == Some(PULL_CONFLICT_SCHEMA)
+        {
+            serde_json::from_value::<PulledConflictEnvelope>(value)
+                .ok()
+                .map(|envelope| envelope.envelope)
+        } else {
+            // Preserve old lossy rows for manual recovery, but never invent the
+            // omitted base hashes/receive time and silently call that a retry.
+            None
+        };
+        let Some(envelope) = envelope else {
             skipped += 1;
             continue;
         };
-        let Ok(operation) = serde_json::from_value::<SyncOperation>(operation.clone()) else {
+        let operation = envelope.operation();
+        if envelope.op_id != conflict.op_id
+            || envelope.kind != conflict.kind
+            || envelope.server_seq <= 0
+            || !is_document_kind(&envelope.kind)
+            || envelope.operation_hash != operation.canonical_identity()?.hash
+            || !envelope.extensions.is_empty()
+        {
             skipped += 1;
             continue;
-        };
-        let Ok(origin) = serde_json::from_value::<SyncOrigin>(origin.clone()) else {
-            skipped += 1;
-            continue;
-        };
-        match store.apply_sync_operation(&operation, &origin) {
+        }
+        match store.retry_legacy_sync_envelope(&envelope) {
             Ok(()) => {
-                let seq = value.get("server_seq").and_then(Value::as_i64).unwrap_or(0);
-                store.mark_sync_accepted(&[(operation.op_id, seq)])?;
-                store.clear_sync_conflict(conflict.op_id)?;
                 applied += 1;
             }
             Err(_) => skipped += 1,
         }
     }
     Ok((applied, skipped))
-}
-
-fn operation_document_id(payload: &Value) -> Option<Uuid> {
-    payload
-        .pointer("/capture/document_id")
-        .or_else(|| payload.get("document_id"))
-        .and_then(Value::as_str)
-        .and_then(|value| Uuid::parse_str(value).ok())
 }
 
 /// Result of one GUI/CLI replication run.

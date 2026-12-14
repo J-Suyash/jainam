@@ -445,6 +445,7 @@ impl LocalStore {
         transaction: &Transaction<'_>,
         request: SaveSaleCapture,
     ) -> Result<SavedSaleReceipt, StorageError> {
+        super::commercial::guard_legacy_command_id(transaction, request.command_id)?;
         request.capture.validate()?;
         if request.command_id.is_nil() {
             return Err(StorageError::InvalidInput("command id is required"));
@@ -945,15 +946,34 @@ impl LocalStore {
         .map(Some)
     }
 
-    /// Literal, case-insensitive sale search over the stored sale number text
-    /// and the customer name (the live party name when a party is linked,
-    /// else the captured raw text). `%` and `_` are ordinary characters, not
+    /// Literal, case-insensitive sale search over the stored sale number,
+    /// captured customer name/contact and current linked party name/phone.
+    /// `%` and `_` are ordinary characters, not
     /// wildcards. Newest-updated first; `limit` is capped at
     /// [`super::MAX_SEARCH_LIMIT`].
     pub fn search_sale_documents(
         &self,
         fragment: &str,
         limit: usize,
+    ) -> Result<Vec<SaleSearchResult>, StorageError> {
+        self.search_sale_documents_filtered(fragment, limit, false)
+    }
+
+    /// Return-source lookup excludes never-completed drafts before applying the
+    /// result limit, so recent drafts cannot hide older matching sale bills.
+    pub fn search_completed_sale_documents(
+        &self,
+        fragment: &str,
+        limit: usize,
+    ) -> Result<Vec<SaleSearchResult>, StorageError> {
+        self.search_sale_documents_filtered(fragment, limit, true)
+    }
+
+    fn search_sale_documents_filtered(
+        &self,
+        fragment: &str,
+        limit: usize,
+        completed_only: bool,
     ) -> Result<Vec<SaleSearchResult>, StorageError> {
         let pattern = format!("%{}%", escape_like(fragment.trim()));
         let limit = limit.clamp(1, MAX_SEARCH_LIMIT) as i64;
@@ -965,11 +985,15 @@ impl LocalStore {
              FROM sale_documents AS d
              LEFT JOIN parties AS p ON p.id = d.customer_party_id
              WHERE (d.sale_number COLLATE NOCASE LIKE ?1 ESCAPE '\\'
-                 OR COALESCE(p.name, d.customer_name_text, '') COLLATE NOCASE LIKE ?1 ESCAPE '\\')
-             ORDER BY d.updated_at_ms DESC, d.id
-             LIMIT ?2",
+                  OR d.customer_name_text COLLATE NOCASE LIKE ?1 ESCAPE '\\'
+                  OR d.customer_contact_text COLLATE NOCASE LIKE ?1 ESCAPE '\\'
+                  OR COALESCE(p.name, '') COLLATE NOCASE LIKE ?1 ESCAPE '\\'
+                  OR COALESCE(p.phone, '') COLLATE NOCASE LIKE ?1 ESCAPE '\\')
+                AND (?3 = 0 OR d.current_completed_revision IS NOT NULL)
+              ORDER BY d.updated_at_ms DESC, d.id
+              LIMIT ?2",
         )?;
-        let rows = statement.query_map(params![pattern, limit], |row| {
+        let rows = statement.query_map(params![pattern, limit, completed_only], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -1106,6 +1130,7 @@ impl LocalStore {
         transaction: &Transaction<'_>,
         mut request: CompleteSaleBill,
     ) -> Result<CompleteSaleReceipt, StorageError> {
+        super::commercial::guard_legacy_command_id(transaction, request.command_id)?;
         // Idempotency canonical is the raw incoming request: any mutation
         // (auto sale number, date normalization) happens after this point, so
         // an unchanged retry with a blank sale number replays the stored
@@ -1137,6 +1162,13 @@ impl LocalStore {
                 command_id: request.command_id,
             });
         }
+        super::commercial::guard_legacy_completion(
+            transaction,
+            crate::commercial::BillKey {
+                kind: crate::commercial::BillKind::Sale,
+                document_id: request.document_id,
+            },
+        )?;
         if request.command_id.is_nil()
             || request.document_id != request.capture.document_id
             || request.expected_revision < 0
@@ -2250,7 +2282,8 @@ mod tests {
                 super::super::AuditActor::default(),
             )
             .unwrap();
-        let mut linked_capture = sale_fixture(linked, "S-LINK", "");
+        let mut linked_capture = sale_fixture(linked, "S-LINK", "Original customer");
+        linked_capture.customer.contact = "9876543210".into();
         linked_capture.customer.party_id = Some(party_id);
         store
             .save_sale_capture(sale_request(linked_capture, 0))
@@ -2293,6 +2326,22 @@ mod tests {
         let live_party = store.search_sale_documents("zebra", 10).unwrap();
         assert_eq!(live_party.len(), 1);
         assert_eq!(live_party[0].document_id, linked);
+
+        // Captured identity remains searchable after live master details change.
+        store
+            .connection
+            .execute(
+                "UPDATE parties SET phone = ?1 WHERE id = ?2",
+                params!["9123456789", party_id.to_string()],
+            )
+            .unwrap();
+        for query in ["original customer", "9876543210", "9123456789"] {
+            let rows = store.search_sale_documents(query, 10).unwrap();
+            assert_eq!(rows.len(), 1, "query {query}");
+            assert_eq!(rows[0].document_id, linked);
+        }
+        // Literal wildcard escaping also applies to contacts.
+        assert!(store.search_sale_documents("987%", 10).unwrap().is_empty());
 
         // A fragment matching several customers returns all of them.
         let both = store.search_sale_documents("books", 10).unwrap();

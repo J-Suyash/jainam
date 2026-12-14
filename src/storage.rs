@@ -17,8 +17,12 @@ use crate::purchase_document::{
     SavedPurchaseDocument, SavedPurchaseReceipt,
 };
 
+mod adjustment_lookup;
+pub use adjustment_lookup::BillSuggestion;
+pub mod commercial;
 mod completion;
 mod history;
+mod invoice;
 pub mod item_search;
 mod ledger;
 mod sale;
@@ -29,6 +33,7 @@ pub use history::{
     HistoryDocumentKind, HistoryFilter, HistoryKindFilter, HistoryRow, HistoryStatusFilter,
     HistoryTab, SalePeriod,
 };
+pub use invoice::InvoiceReader;
 pub use item_search::{ItemMovement, ItemSearchResult};
 pub use ledger::{
     LedgerBook, LedgerDocumentKind, LedgerEntry, LedgerParty, LedgerPartyKind, LedgerPayment,
@@ -53,8 +58,10 @@ pub use crate::purchase_document::{BARCODE_NUMBER_MAX, BARCODE_NUMBER_MIN, gener
 /// version 6 adds typed sale documents (no GST), sale completion/payment/stock
 /// facts and history filter tabs; version 7 adds nullable fiscal-year/quarter
 /// metadata on `sale_documents` for fiscal-year sale numbers and period
-/// filtering. The ordered migration runner preserves existing legacy rows.
-const SCHEMA_VERSION: i64 = 7;
+/// filtering; version 8 adds the internal commercial evidence/recognition kernel
+/// plus the ordinary sync transport journal. The ordered migration runner
+/// preserves existing legacy rows.
+pub const SCHEMA_VERSION: i64 = 8;
 const INITIAL_SCHEMA: &str = include_str!("../migrations/0001_initial.sql");
 const V2_SCHEMA: &str = include_str!("../migrations/0002_purchase_documents.sql");
 const V3_SCHEMA: &str = include_str!("../migrations/0003_purchase_item_commands.sql");
@@ -62,6 +69,7 @@ const V4_SCHEMA: &str = include_str!("../migrations/0004_purchase_completion.sql
 const V5_SCHEMA: &str = include_str!("../migrations/0005_sync.sql");
 const V6_SCHEMA: &str = include_str!("../migrations/0006_sales.sql");
 const V7_SCHEMA: &str = include_str!("../migrations/0007_sale_number_period.sql");
+const V8_SCHEMA: &str = include_str!("../migrations/0008_commercial_kernel.sql");
 
 const V4_TABLES: [&str; 24] = [
     "app_users",
@@ -170,6 +178,42 @@ const V6_TABLES: [&str; 38] = [
 /// fingerprint is identical to version 6; the distinction is carried by the
 /// `user_version` stamp (and a column-presence guard for an unstamped file).
 const V7_TABLES: [&str; 38] = V6_TABLES;
+
+const V8_ADDED_TABLES: &[&str] = &[
+    "commercial_operations",
+    "commercial_sequences",
+    "commercial_replay_receipts",
+    "commercial_draft_documents",
+    "commercial_draft_revisions",
+    "commercial_promises",
+    "commercial_money_facts",
+    "commercial_claims",
+    "commercial_fact_links",
+    "commercial_claim_decisions",
+    "commercial_recognized_notes",
+    "commercial_recognized_numbers",
+    "commercial_recognized_entries",
+    "commercial_recognized_reversals",
+    "commercial_adjustment_cancellations",
+    "commercial_counters",
+    "commercial_number_sequences",
+    "commercial_action_dependencies",
+    "commercial_action_resources",
+    "commercial_resource_heads",
+    "commercial_cases",
+    "commercial_case_resources",
+    "commercial_case_events",
+    "commercial_outbox",
+    "commercial_publish_outbox",
+    "commercial_inbox",
+    "commercial_transport_progress",
+    "commercial_bundles",
+    "sync_transport_queue",
+    "sync_transport_dependencies",
+    "sync_transport_publications",
+    "sync_transport_inbox",
+    "sync_transport_progress",
+];
 
 const SEQUENCE_COUNTER_NAME: &str = "purchase_operation";
 /// Marker stored on each serialized pending operation body.
@@ -291,6 +335,9 @@ pub enum StorageError {
         current_completed_revision: i64,
     },
     CompletionValidation(String),
+    /// B1 does not yet expose guarded bill re-completion with external facts.
+    /// Existing command retries remain valid; new edits must not bypass it.
+    CommercialGuardRequired,
     /// A sync/catalog replication conflict. The message is a stable explanation
     /// for the conflict log; the caller decides whether to retry or surface it.
     SyncConflict(String),
@@ -315,6 +362,9 @@ impl fmt::Display for StorageError {
                 "completed revision conflict: expected {expected_completed_revision}, current {current_completed_revision}; reopen and review"
             ),
             Self::CompletionValidation(message) => formatter.write_str(message),
+            Self::CommercialGuardRequired => formatter.write_str(
+                "bill has external commercial settlements; guarded correction is not yet available",
+            ),
             Self::SyncConflict(message) => {
                 write!(formatter, "sync conflict: {message}")
             }
@@ -908,6 +958,7 @@ impl LocalStore {
         transaction: &Transaction<'_>,
         request: SavePurchaseCapture,
     ) -> Result<SavedPurchaseReceipt, StorageError> {
+        commercial::guard_legacy_command_id(transaction, request.command_id)?;
         request.capture.validate()?;
         if request.command_id.is_nil() {
             return Err(StorageError::InvalidInput("command id is required"));
@@ -1394,7 +1445,8 @@ impl LocalStore {
     }
 
     /// v2 typed-document search only. The fragment matches literally and
-    /// case-insensitively; `%` and `_` are ordinary characters. Legacy v1 bill
+    /// case-insensitively over number, captured supplier name/contact and current
+    /// linked party name/phone; `%` and `_` are ordinary characters. Legacy v1 bill
     /// rows are never mixed in.
     pub fn search_purchase_documents(
         &self,
@@ -1417,6 +1469,34 @@ impl LocalStore {
         offset: usize,
         limit: usize,
     ) -> Result<Vec<PurchaseSearchResult>, StorageError> {
+        self.search_purchase_documents_filtered(
+            invoice_fragment,
+            from_date,
+            to_date,
+            offset,
+            limit,
+            false,
+        )
+    }
+
+    /// Completed purchase source lookup filters drafts before limiting results.
+    pub fn search_completed_purchase_documents(
+        &self,
+        fragment: &str,
+        limit: usize,
+    ) -> Result<Vec<PurchaseSearchResult>, StorageError> {
+        self.search_purchase_documents_filtered(fragment, None, None, 0, limit, true)
+    }
+
+    fn search_purchase_documents_filtered(
+        &self,
+        invoice_fragment: &str,
+        from_date: Option<&str>,
+        to_date: Option<&str>,
+        offset: usize,
+        limit: usize,
+        completed_only: bool,
+    ) -> Result<Vec<PurchaseSearchResult>, StorageError> {
         let pattern = format!("%{}%", escape_like(invoice_fragment.trim()));
         let limit = limit.clamp(1, MAX_SEARCH_LIMIT) as i64;
         let offset = offset as i64;
@@ -1430,15 +1510,20 @@ impl LocalStore {
              FROM purchase_documents AS d
              LEFT JOIN parties AS p ON p.id = d.supplier_party_id
              WHERE (d.supplier_invoice_number COLLATE NOCASE LIKE ?1 ESCAPE '\\'
-                 OR COALESCE(p.name, d.supplier_name_text, '') COLLATE NOCASE LIKE ?1 ESCAPE '\\')
+                  OR d.supplier_name_text COLLATE NOCASE LIKE ?1 ESCAPE '\\'
+                  OR d.supplier_contact_text COLLATE NOCASE LIKE ?1 ESCAPE '\\'
+                  OR COALESCE(p.name, '') COLLATE NOCASE LIKE ?1 ESCAPE '\\'
+                  OR COALESCE(p.phone, '') COLLATE NOCASE LIKE ?1 ESCAPE '\\')
                AND (?2 IS NULL OR {BILL_DATE_KEY_SQL} >= ?2)
-               AND (?3 IS NULL OR {BILL_DATE_KEY_SQL} <= ?3)
+                AND (?3 IS NULL OR {BILL_DATE_KEY_SQL} <= ?3)
+                AND (?6 = 0 OR d.current_completed_revision IS NOT NULL)
              ORDER BY d.updated_at_ms DESC, d.id
              LIMIT ?4 OFFSET ?5"
         );
         let mut statement = self.connection.prepare(&sql)?;
-        let rows =
-            statement.query_map(params![pattern, from_key, to_key, limit, offset], |row| {
+        let rows = statement.query_map(
+            params![pattern, from_key, to_key, limit, offset, completed_only],
+            |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -1449,7 +1534,8 @@ impl LocalStore {
                     row.get::<_, Option<i64>>(6)?,
                     row.get::<_, String>(7)?,
                 ))
-            })?;
+            },
+        )?;
 
         let mut results = Vec::new();
         for row in rows {
@@ -1893,8 +1979,8 @@ impl LocalStore {
         limit: usize,
     ) -> Result<Vec<CatalogItemMatch>, StorageError> {
         let tokens = catalog_tokens(query);
-        let limit = limit.min(MAX_SEARCH_LIMIT);
-        if tokens.is_empty() || limit == 0 {
+        let result_limit = limit.min(MAX_SEARCH_LIMIT);
+        if tokens.is_empty() || result_limit == 0 {
             return Ok(Vec::new());
         }
         let (conditions, patterns) = catalog_conditions(
@@ -1913,10 +1999,8 @@ impl LocalStore {
              FROM items AS i
              LEFT JOIN item_groups AS g ON g.id = i.item_group_id
              WHERE {}
-             ORDER BY i.name COLLATE NOCASE, i.id
-             LIMIT {}",
+             ORDER BY i.name COLLATE NOCASE, i.id",
             conditions.join(" AND "),
-            limit,
         );
         let mut statement = self.connection.prepare(&sql)?;
         let rows = statement.query_map(params_from_iter(patterns.iter()), |row| {
@@ -1934,7 +2018,7 @@ impl LocalStore {
         for row in rows {
             let (id, name, barcode, hsn_code, group_name, default_mrp, default_selling_price) =
                 row?;
-            matches.push(CatalogItemMatch {
+            let candidate = CatalogItemMatch {
                 item_id: parse_uuid_column(&id)?,
                 name,
                 barcode,
@@ -1942,7 +2026,13 @@ impl LocalStore {
                 group_name,
                 default_mrp,
                 default_selling_price,
-            });
+            };
+            if item_matches_catalog_query(&candidate, &tokens) {
+                matches.push(candidate);
+                if matches.len() == result_limit {
+                    break;
+                }
+            }
         }
         Ok(matches)
     }
@@ -1987,6 +2077,8 @@ impl LocalStore {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        commercial::guard_legacy_command_id(&transaction, request.command_id)?;
 
         // 1. Replay a previously accepted Add command with the identical request.
         let existing: Option<(String, String)> = transaction
@@ -2207,6 +2299,11 @@ fn resolve_schema_version(stamped_version: i64, tables: &[String]) -> Result<i64
     if stamped_version == 0 {
         if tables.is_empty() {
             return Ok(0);
+        } else if tables.len() == V7_TABLES.len() + V8_ADDED_TABLES.len()
+            && contains_schema(tables, &V7_TABLES)
+            && contains_schema(tables, V8_ADDED_TABLES)
+        {
+            return Ok(8);
         } else if is_schema(tables, &V1_TABLES) {
             return Ok(1);
         } else if is_schema(tables, &V2_TABLES) {
@@ -2242,6 +2339,7 @@ fn resolve_schema_version(stamped_version: i64, tables: &[String]) -> Result<i64
         5 => contains_schema(tables, &V5_TABLES),
         6 => contains_schema(tables, &V6_TABLES),
         7 => contains_schema(tables, &V7_TABLES),
+        8 => contains_schema(tables, &V7_TABLES) && contains_schema(tables, V8_ADDED_TABLES),
         _ => false,
     };
     if !has_core {
@@ -2363,6 +2461,9 @@ fn migrate(connection: &mut Connection) -> Result<(), StorageError> {
         // unparseable dates stay NULL and remain visible without a period
         // filter.
         backfill_sale_periods(&transaction)?;
+    }
+    if version < 8 {
+        transaction.execute_batch(V8_SCHEMA)?;
     }
     transaction.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
 
@@ -2713,6 +2814,67 @@ fn catalog_conditions(tokens: &[String], fields: &[&str]) -> (Vec<String>, Vec<S
     (conditions, patterns)
 }
 
+/// A multi-word autocomplete query matches distinct word prefixes. Without
+/// this second-stage check, `MTG M` incorrectly finds `MTG ENGLISH OLYMPIAD`
+/// because both SQL substring clauses reuse the `M` inside `MTG`. Single-word
+/// search retains the existing substring behavior; multi-word name/group terms
+/// each consume a separate word, while barcode and HSN remain searchable.
+fn item_matches_catalog_query(item: &CatalogItemMatch, query: &[String]) -> bool {
+    catalog_item_query_matches(
+        &query.join(" "),
+        &[&item.name, &item.barcode, &item.hsn_code, &item.group_name],
+    )
+}
+
+/// Shared item autocomplete matcher used by storage and both entry pages.
+/// One term remains a case-insensitive substring search. For multiple terms,
+/// each term must prefix a distinct name/group word. Barcode/HSN are whole
+/// code terms, eligible only when the term contains a digit or punctuation,
+/// or equals the complete code. Thus a partial brand letter cannot consume a
+/// second copy of the name through its barcode. Terms are processed
+/// longest-first; prefix match sets are nested or
+/// disjoint, so this greedy assignment is complete and cannot backtrack.
+pub fn catalog_item_query_matches(query: &str, fields: &[&str; 4]) -> bool {
+    let tokens: Vec<String> = catalog_tokens(query);
+    if tokens.is_empty() {
+        return false;
+    }
+    if tokens.len() == 1 {
+        return fields
+            .iter()
+            .any(|field| field.to_lowercase().contains(&tokens[0]));
+    }
+
+    let mut words: Vec<String> = [fields[0], fields[3]]
+        .into_iter()
+        .flat_map(|field| {
+            field
+                .split(|character: char| !character.is_alphanumeric())
+                .filter(|word| !word.is_empty())
+                .map(str::to_lowercase)
+        })
+        .collect();
+    let mut codes: Vec<String> = [fields[1], fields[2]]
+        .into_iter()
+        .filter(|code| !code.trim().is_empty())
+        .map(|code| code.trim().to_lowercase())
+        .collect();
+    let mut terms = tokens;
+    terms.sort_by_key(|term| std::cmp::Reverse(term.chars().count()));
+    for term in terms {
+        if let Some(index) = words.iter().position(|word| word.starts_with(&term)) {
+            words.swap_remove(index);
+        } else if let Some(index) = codes.iter().position(|code| {
+            code == &term || (term.chars().any(|c| !c.is_alphabetic()) && code.starts_with(&term))
+        }) {
+            codes.swap_remove(index);
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
 fn parse_uuid_column(value: &str) -> Result<Uuid, StorageError> {
     Uuid::parse_str(value).map_err(|_| StorageError::CorruptDocument("stored id is not a UUID"))
 }
@@ -2978,7 +3140,7 @@ fn restrict_inventory_permissions(path: &Path) {
 mod tests {
     use super::{
         AuditActor, CreatePurchaseItemOnAdd, INITIAL_SCHEMA, ItemSelection, LocalStore, NewItem,
-        StorageError, V2_SCHEMA, V3_SCHEMA, V4_SCHEMA, V5_SCHEMA, V6_SCHEMA,
+        SCHEMA_VERSION, StorageError, V2_SCHEMA, V3_SCHEMA, V4_SCHEMA, V5_SCHEMA, V6_SCHEMA,
     };
     use crate::purchase_document::{
         PurchaseAttribution, SavePurchaseCapture, capture_from_ui_snapshot,
@@ -3044,7 +3206,7 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 7);
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
         assert_eq!(status, "draft");
         assert_eq!(line_count, 1);
         assert_eq!(event_count, 2);
@@ -3156,6 +3318,52 @@ mod tests {
                 .iter()
                 .any(|result| result.supplier_name.as_deref() == Some("South Books"))
         );
+    }
+
+    #[test]
+    fn typed_purchase_search_matches_captured_and_current_name_and_phone_literally() {
+        let mut store = LocalStore::in_memory().unwrap();
+        let party = store
+            .create_party(
+                "Current supplier",
+                None,
+                None,
+                None,
+                None,
+                AuditActor::default(),
+            )
+            .unwrap();
+        let id = Uuid::new_v4();
+        let mut request = sample_request(id, 0);
+        request.capture.supplier.party_id = Some(party);
+        request.capture.supplier.name = "Original supplier".into();
+        request.capture.supplier.contact = "9876543210".into();
+        store.save_purchase_capture(request).unwrap();
+        store
+            .connection
+            .execute(
+                "UPDATE parties SET phone = ?1 WHERE id = ?2",
+                params!["9123456789", party.to_string()],
+            )
+            .unwrap();
+        let before = store.connection.total_changes();
+        for query in [
+            "original supplier",
+            "current supplier",
+            "9876543210",
+            "9123456789",
+        ] {
+            let rows = store.search_purchase_documents(query, 10).unwrap();
+            assert_eq!(rows.len(), 1, "query {query}");
+            assert_eq!(rows[0].document_id, id);
+        }
+        assert!(
+            store
+                .search_purchase_documents("987%", 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(store.connection.total_changes(), before);
     }
 
     #[test]
@@ -3333,7 +3541,7 @@ mod tests {
     #[test]
     fn fresh_database_migrates_to_version_seven_with_sale_tables() {
         let store = LocalStore::in_memory().expect("database should initialize");
-        assert_eq!(store.schema_version().unwrap(), 7);
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
         assert_eq!(store.integrity_check().unwrap(), "ok");
 
         let sale_tables: i64 = store
@@ -3424,7 +3632,7 @@ mod tests {
         }
 
         let store = LocalStore::open(database.path()).expect("v5 database should migrate");
-        assert_eq!(store.schema_version().unwrap(), 7);
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
         assert_eq!(store.integrity_check().unwrap(), "ok");
 
         // The pre-migration versioned snapshot exists and still carries the
@@ -3516,7 +3724,7 @@ mod tests {
         }
 
         let store = LocalStore::open(database.path()).expect("v6 database should migrate");
-        assert_eq!(store.schema_version().unwrap(), 7);
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
         assert_eq!(store.integrity_check().unwrap(), "ok");
 
         let period = |id: Uuid| -> (Option<i64>, Option<i64>) {
@@ -3541,13 +3749,13 @@ mod tests {
         let database = MigrationDb::new("v7-reopen");
         {
             let store = LocalStore::open(database.path()).unwrap();
-            assert_eq!(store.schema_version().unwrap(), 7);
+            assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
         }
 
         // Reopening the stamped-current database recognizes it as ours without
         // a migration pass and never writes a pre-migration snapshot.
         let store = LocalStore::open(database.path()).expect("stamped database reopens");
-        assert_eq!(store.schema_version().unwrap(), 7);
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
         assert_eq!(store.integrity_check().unwrap(), "ok");
         let backups = std::fs::read_dir(&database.dir)
             .unwrap()

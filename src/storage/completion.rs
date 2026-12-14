@@ -156,6 +156,7 @@ impl LocalStore {
         transaction: &Transaction<'_>,
         mut request: CompletePurchaseBill,
     ) -> Result<CompletePurchaseReceipt, StorageError> {
+        super::commercial::guard_legacy_command_id(transaction, request.command_id)?;
         // Deterministic auto-supplier identity. Derive before canonicalization
         // so a retry with `party_id: None` maps to the same row, and so the
         // canonical request (and queued pending operation) always carries the id.
@@ -191,6 +192,13 @@ impl LocalStore {
                 command_id: request.command_id,
             });
         }
+        super::commercial::guard_legacy_completion(
+            transaction,
+            crate::commercial::BillKey {
+                kind: crate::commercial::BillKind::Purchase,
+                document_id: request.document_id,
+            },
+        )?;
         if request.command_id.is_nil()
             || request.document_id != request.capture.document_id
             || request.expected_revision < 0

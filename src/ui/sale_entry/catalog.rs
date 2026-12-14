@@ -140,7 +140,12 @@ pub fn filter_parties(query: &str, parties: &[PartySuggestion]) -> Vec<PartySugg
 pub fn filter_items(query: &str, items: &[ItemSuggestion]) -> Vec<ItemSuggestion> {
     items
         .iter()
-        .filter(|item| matches_tokens(query, &[&item.name, &item.barcode, &item.hsn, &item.group]))
+        .filter(|item| {
+            jainam_inventory::storage::catalog_item_query_matches(
+                query,
+                &[&item.name, &item.barcode, &item.hsn, &item.group],
+            )
+        })
         .cloned()
         .collect()
 }
@@ -276,6 +281,41 @@ mod tests {
             item("Notebook", "A002", "Books"),
         ];
         assert_eq!(filter_items("notebook", &items).len(), 2);
+    }
+
+    #[test]
+    fn multi_word_item_and_session_matching_uses_shared_prefix_rules() {
+        let olympiad = item("MTG ENGLISH OLYMPIAD", "MTG-EO-01", "Books");
+        assert!(filter_items("MTG M", std::slice::from_ref(&olympiad)).is_empty());
+        assert_eq!(
+            filter_items("MTG E", std::slice::from_ref(&olympiad)).len(),
+            1
+        );
+        assert_eq!(
+            filter_items("GLISH", std::slice::from_ref(&olympiad)).len(),
+            1
+        );
+        assert_eq!(
+            filter_items("Notebook A001", &[item("Notebook", "A001", "Books")]).len(),
+            1
+        );
+        assert_eq!(
+            filter_items("MTG M", &[item("MTG MATHS", "", "Books")]).len(),
+            1
+        );
+
+        let session = session_items(
+            [session(
+                None,
+                "MTG ENGLISH OLYMPIAD",
+                "MTG-EO-01",
+                "Books",
+                IdentityResolution::Unresolved,
+            )]
+            .into_iter(),
+        );
+        assert!(filter_items("MTG M", &session).is_empty());
+        assert_eq!(filter_items("MTG E", &session).len(), 1);
     }
 
     #[test]

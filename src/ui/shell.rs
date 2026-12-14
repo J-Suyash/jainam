@@ -1,7 +1,8 @@
 //! Top-level application shell hosting the book's pages.
 //!
 //! The shell owns the top-level views — "Purchase entry", "Sale entry",
-//! "History", "Ledger", "Stock" and "Item search" — and renders exactly one
+//! "History", "Ledger", "Stock", "Item search" and three draft-only adjustment
+//! workspaces — and renders exactly one
 //! page at a time. Navigation is
 //! available both from the compact top tab strip and the app-level left
 //! sidebar; both call the same [`AppShell::activate_page`] path. The sidebar
@@ -20,6 +21,7 @@
 //! bindings and no focus stops, so they can never shadow a page key map or take
 //! focus from a field. The window title names the active page.
 
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -31,19 +33,24 @@ use jainam_inventory::storage::{HistoryDocumentKind, LocalStore};
 use jainam_inventory::ui_drafts::DraftStore;
 use uuid::Uuid;
 
+use super::credit_notes::CreditNotesView;
 use super::history_view::HistoryView;
 use super::item_search::ItemSearchView;
 use super::ledger_view::LedgerView;
 use super::purchase_entry::PurchaseEntryView;
+use super::return_entry::{DraftKind, LookupReader, ReturnEntryView};
 use super::sale_entry::SaleEntryView;
 use super::stock_view::StockView;
 use super::theme;
 
-/// The four top-level pages of the book, in tab-strip order.
+/// The retained top-level pages of the book, in tab-strip order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShellPage {
     PurchaseEntry,
     SaleEntry,
+    PurchaseReturn,
+    SalesReturn,
+    CreditNotes,
     History,
     Ledger,
     Stock,
@@ -52,9 +59,12 @@ pub enum ShellPage {
 
 impl ShellPage {
     /// Every page in tab-strip order.
-    const ALL: [ShellPage; 6] = [
+    const ALL: [ShellPage; 9] = [
         ShellPage::PurchaseEntry,
         ShellPage::SaleEntry,
+        ShellPage::PurchaseReturn,
+        ShellPage::SalesReturn,
+        ShellPage::CreditNotes,
         ShellPage::History,
         ShellPage::Ledger,
         ShellPage::Stock,
@@ -65,6 +75,9 @@ impl ShellPage {
         match self {
             Self::PurchaseEntry => "Purchase entry",
             Self::SaleEntry => "Sale entry",
+            Self::PurchaseReturn => "Purchase return",
+            Self::SalesReturn => "Sales return",
+            Self::CreditNotes => "Credit notes",
             Self::History => "History",
             Self::Ledger => "Ledger",
             Self::Stock => "Stock",
@@ -77,6 +90,9 @@ impl ShellPage {
         match self {
             Self::PurchaseEntry => "shell-tab-purchase",
             Self::SaleEntry => "shell-tab-sale",
+            Self::PurchaseReturn => "shell-tab-purchase-return",
+            Self::SalesReturn => "shell-tab-sales-return",
+            Self::CreditNotes => "shell-tab-credit-notes",
             Self::History => "shell-tab-history",
             Self::Ledger => "shell-tab-ledger",
             Self::Stock => "shell-tab-stock",
@@ -89,6 +105,9 @@ impl ShellPage {
         match self {
             Self::PurchaseEntry => "Jainam Book House — Purchase entry",
             Self::SaleEntry => "Jainam Book House — Sale entry",
+            Self::PurchaseReturn => "Jainam Book House — Purchase return (draft only)",
+            Self::SalesReturn => "Jainam Book House — Sales return (draft only)",
+            Self::CreditNotes => "Jainam Book House — Credit notes (draft only)",
             Self::History => "Jainam Book House — History",
             Self::Ledger => "Jainam Book House — Ledger",
             Self::Stock => "Jainam Book House — Stock",
@@ -107,6 +126,10 @@ pub struct AppShell {
     /// The sale page entity, built once with its own inventory connection and
     /// sale draft store.
     sale: Entity<SaleEntryView>,
+    /// Separate retained raw sessions; shared lookup has no editor/command handle.
+    purchase_return: Entity<ReturnEntryView>,
+    sales_return: Entity<ReturnEntryView>,
+    credit_notes: Entity<CreditNotesView>,
     /// Read-only combined history page. It owns its own inventory connection;
     /// the history-tab CRUD needs `&mut LocalStore`, so a private connection is
     /// cleaner than sharing the entry pages' stores.
@@ -120,6 +143,7 @@ pub struct AppShell {
     /// Whether each page's one-time install has run. Each must run exactly once.
     purchase_installed: bool,
     sale_installed: bool,
+    adjustment_drafts_installed: bool,
     history_installed: bool,
     stock_installed: bool,
     item_search_installed: bool,
@@ -145,6 +169,9 @@ impl AppShell {
         stock_local_store: Option<LocalStore>,
         item_search_local_store: Option<LocalStore>,
         ledger_local_store: Option<LocalStore>,
+        adjustment_lookup_store: Option<LocalStore>,
+        adjustment_draft_store: Option<DraftStore>,
+        adjustment_drafts_status: String,
         cx: &mut Context<Self>,
     ) -> Self {
         let purchase = cx.new(|cx| {
@@ -169,16 +196,44 @@ impl AppShell {
         let stock = cx.new(|cx| StockView::new(stock_local_store, cx));
         let item_search = cx.new(|cx| ItemSearchView::new(item_search_local_store, cx));
         let ledger = cx.new(|cx| LedgerView::new(ledger_local_store, cx));
+        // Reuse the existing UI-draft file with isolated keys. No existing
+        // editor's connection, constructor or raw session is transferred.
+        let drafts = adjustment_draft_store.map(|store| Rc::new(RefCell::new(store)));
+        let reader = LookupReader::new(adjustment_lookup_store);
+        let purchase_return = cx.new(|cx| {
+            ReturnEntryView::new(
+                DraftKind::PurchaseReturn,
+                drafts.clone(),
+                adjustment_drafts_status.clone(),
+                reader.clone(),
+                cx,
+            )
+        });
+        let sales_return = cx.new(|cx| {
+            ReturnEntryView::new(
+                DraftKind::SalesReturn,
+                drafts.clone(),
+                adjustment_drafts_status.clone(),
+                reader.clone(),
+                cx,
+            )
+        });
+        let credit_notes =
+            cx.new(|cx| CreditNotesView::new(drafts, adjustment_drafts_status, reader, cx));
         Self {
             active_page: ShellPage::PurchaseEntry,
             purchase,
             sale,
+            purchase_return,
+            sales_return,
+            credit_notes,
             history,
             ledger,
             stock,
             item_search,
             purchase_installed: false,
             sale_installed: false,
+            adjustment_drafts_installed: false,
             history_installed: false,
             stock_installed: false,
             item_search_installed: false,
@@ -198,6 +253,12 @@ impl AppShell {
             self.sale_installed = true;
             self.sale.update(cx, |view, cx| view.install(cx));
         }
+        if !self.adjustment_drafts_installed {
+            self.adjustment_drafts_installed = true;
+            self.purchase_return.update(cx, |view, cx| view.install(cx));
+            self.sales_return.update(cx, |view, cx| view.install(cx));
+            self.credit_notes.update(cx, |view, cx| view.install(cx));
+        }
         if !self.history_installed {
             self.history_installed = true;
             self.history.update(cx, |view, cx| view.install(cx));
@@ -213,6 +274,24 @@ impl AppShell {
                         })
                         .ok();
                 }));
+            });
+            let shell = cx.weak_entity();
+            self.history.update(cx, |view, _cx| {
+                view.set_adjustment_handler(Rc::new(
+                    move |kind, document_id, completed_revision, window, cx| {
+                        shell
+                            .update(cx, |shell, cx| {
+                                shell.prepare_history_adjustment(
+                                    kind,
+                                    document_id,
+                                    completed_revision,
+                                    window,
+                                    cx,
+                                );
+                            })
+                            .ok();
+                    },
+                ));
             });
         }
         if !self.stock_installed {
@@ -233,8 +312,7 @@ impl AppShell {
         }
         if !self.item_search_installed {
             self.item_search_installed = true;
-            self.item_search
-                .update(cx, |view, cx| view.install(cx));
+            self.item_search.update(cx, |view, cx| view.install(cx));
             let shell = cx.weak_entity();
             self.item_search.update(cx, |view, _cx| {
                 view.set_open_document_handler(Rc::new(move |kind, document_id, window, cx| {
@@ -262,6 +340,18 @@ impl AppShell {
                 self.sale
                     .update(cx, |view, cx| view.refresh_today_defaults(cx));
                 self.sale
+                    .update(cx, |view, cx| view.focus_initial(window, cx));
+            }
+            ShellPage::PurchaseReturn => {
+                self.purchase_return
+                    .update(cx, |view, cx| view.focus_initial(window, cx));
+            }
+            ShellPage::SalesReturn => {
+                self.sales_return
+                    .update(cx, |view, cx| view.focus_initial(window, cx));
+            }
+            ShellPage::CreditNotes => {
+                self.credit_notes
                     .update(cx, |view, cx| view.focus_initial(window, cx));
             }
             ShellPage::History => {
@@ -325,6 +415,24 @@ impl AppShell {
                 self.sale
                     .update(cx, |view, cx| view.focus_initial(window, cx));
             }
+            ShellPage::PurchaseReturn => {
+                self.purchase_return.update(cx, |view, cx| {
+                    view.refresh_on_activate(cx);
+                    view.focus_initial(window, cx);
+                });
+            }
+            ShellPage::SalesReturn => {
+                self.sales_return.update(cx, |view, cx| {
+                    view.refresh_on_activate(cx);
+                    view.focus_initial(window, cx);
+                });
+            }
+            ShellPage::CreditNotes => {
+                self.credit_notes.update(cx, |view, cx| {
+                    view.refresh_on_activate(cx);
+                    view.focus_initial(window, cx);
+                });
+            }
             ShellPage::History => {
                 self.history
                     .update(cx, |view, cx| view.refresh_on_activate(cx));
@@ -386,6 +494,37 @@ impl AppShell {
         cx.notify();
     }
 
+    fn prepare_history_adjustment(
+        &mut self,
+        kind: DraftKind,
+        document_id: Uuid,
+        completed_revision: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let page = match kind {
+            DraftKind::PurchaseReturn => {
+                self.purchase_return.update(cx, |view, cx| {
+                    view.select_history_source(document_id, completed_revision, cx)
+                });
+                ShellPage::PurchaseReturn
+            }
+            DraftKind::SalesReturn => {
+                self.sales_return.update(cx, |view, cx| {
+                    view.select_history_source(document_id, completed_revision, cx)
+                });
+                ShellPage::SalesReturn
+            }
+            DraftKind::CustomerCredit => {
+                self.credit_notes.update(cx, |view, cx| {
+                    view.prepare_from_history(document_id, completed_revision, cx)
+                });
+                ShellPage::CreditNotes
+            }
+        };
+        self.activate_page(page, window, cx);
+    }
+
     /// Mouse-only page tabs: no focus stops and no key bindings, so the strip
     /// can never take focus from a purchase field or shadow the bill-entry key
     /// map. The ☰ pin toggle shares the same rules and sits at the right edge.
@@ -406,13 +545,22 @@ impl AppShell {
             .bg(theme::sidebar())
             .border_b_1()
             .border_color(theme::border())
-            .child(tabs)
+            .child(
+                div()
+                    .id("shell-page-tabs-scroll")
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_x_scroll()
+                    .child(tabs),
+            )
             .child(self.render_pin_toggle(cx))
     }
 
     fn render_tab(&self, page: ShellPage, active: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         div()
             .id(SharedString::from(page.element_id()))
+            .flex_none()
+            .whitespace_nowrap()
             .mt_1()
             .mb(px(2.))
             .flex()
@@ -687,6 +835,9 @@ impl AppShell {
         match self.active_page {
             ShellPage::PurchaseEntry => self.purchase.clone().into_any_element(),
             ShellPage::SaleEntry => self.sale.clone().into_any_element(),
+            ShellPage::PurchaseReturn => self.purchase_return.clone().into_any_element(),
+            ShellPage::SalesReturn => self.sales_return.clone().into_any_element(),
+            ShellPage::CreditNotes => self.credit_notes.clone().into_any_element(),
             ShellPage::History => self.history.clone().into_any_element(),
             ShellPage::Ledger => self.ledger.clone().into_any_element(),
             ShellPage::Stock => self.stock.clone().into_any_element(),

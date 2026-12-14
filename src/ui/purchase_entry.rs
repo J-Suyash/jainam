@@ -14,14 +14,14 @@
 //! working-session authority for unfinished input.
 
 use gpui::{
-    App, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight, MouseDownEvent, MouseButton,
+    App, ClickEvent, Context, Div, Entity, FocusHandle, FontWeight, MouseButton, MouseDownEvent,
     Render, Rgba, ScrollHandle, ScrollWheelEvent, SharedString, Window, div, prelude::*, px,
 };
+use jainam_inventory::party_save::{PartyIdentity, PartySavePlan, party_save_plan};
 use jainam_inventory::pricing::{
     self, BillAdjustmentInput, BillAmounts, DiscountKind, GstInput, LineAmounts, LineInput,
     PriceError,
 };
-use jainam_inventory::party_save::{PartyIdentity, PartySavePlan, party_save_plan};
 use jainam_inventory::purchase_completion::{CompletePurchaseBill, PurchasePaymentInput};
 use jainam_inventory::purchase_document::{
     CalculationSnapshot, IdentityResolution, LoadedPurchaseDocument, PartyDisplay,
@@ -2150,8 +2150,7 @@ impl PurchaseEntryView {
             }
         };
         let capture = loaded.document.capture.clone();
-        let prefill_error =
-            self.fill_supplier_from_capture(&capture, &loaded.party_display, cx);
+        let prefill_error = self.fill_supplier_from_capture(&capture, &loaded.party_display, cx);
         self.loading_document = false;
         if let Some(error) = prefill_error {
             self.invoice_error = Some(error);
@@ -2374,26 +2373,14 @@ impl PurchaseEntryView {
             return;
         }
         let clear = self.line_form.linked_barcode.is_some()
-            || self
-                .line_form
-                .barcode
-                .read(cx)
-                .content()
-                .trim()
-                .is_empty();
+            || self.line_form.barcode.read(cx).content().trim().is_empty();
         if clear {
             self.item_matches.clear();
             self.item_highlight = 0;
             self.item_error = None;
             return;
         }
-        let query = self
-            .line_form
-            .barcode
-            .read(cx)
-            .content()
-            .trim()
-            .to_string();
+        let query = self.line_form.barcode.read(cx).content().trim().to_string();
         self.refresh_item_matches_for_query(&query);
     }
 
@@ -2573,11 +2560,7 @@ impl PurchaseEntryView {
             email.as_deref().unwrap_or(""),
             address.as_deref().unwrap_or(""),
         );
-        match party_save_plan(
-            self.supplier_saved.as_ref(),
-            &current_identity,
-            &matches,
-        ) {
+        match party_save_plan(self.supplier_saved.as_ref(), &current_identity, &matches) {
             PartySavePlan::AlreadySaved => {
                 self.supplier_duplicate_confirmed = false;
                 self.pending_duplicate_supplier = None;
@@ -2756,11 +2739,7 @@ impl PurchaseEntryView {
 
     /// Fill the pending line from a chosen suggestion: the catalog identity
     /// link plus the name/barcode/HSN/group fields. Clears the suggestion list.
-    fn apply_item_suggestion(
-        &mut self,
-        item: catalog::ItemSuggestion,
-        cx: &mut Context<Self>,
-    ) {
+    fn apply_item_suggestion(&mut self, item: catalog::ItemSuggestion, cx: &mut Context<Self>) {
         self.line_form.item_id = item.item_id;
         self.line_form.identity = normalize_identity(item.item_id, item.identity);
         self.line_form.linked_name = Some(item.name.clone());
@@ -3858,7 +3837,8 @@ impl PurchaseEntryView {
                     "Cancelled the duplicate supplier save. Nothing was created.".to_string();
                 self.status_kind = StatusKind::Info;
                 cx.notify();
-            }            ButtonAction::CancelDuplicateAdd => {
+            }
+            ButtonAction::CancelDuplicateAdd => {
                 self.pending_duplicate_add = None;
                 self.form_error = None;
                 self.status =
@@ -4119,11 +4099,7 @@ impl PurchaseEntryView {
             // A linked row whose name was retyped renames the catalog item
             // itself, keeping the link. Historical rows keep their recorded
             // name snapshots; future suggestions show the new name.
-            let linked_name = self
-                .line_form
-                .linked_name
-                .clone()
-                .unwrap_or_default();
+            let linked_name = self.line_form.linked_name.clone().unwrap_or_default();
             if values.name.trim() != linked_name.trim() {
                 let actor = AuditActor {
                     user_id: None,
@@ -4146,8 +4122,7 @@ impl PurchaseEntryView {
                     Some(Err(message)) => {
                         set_text(&self.line_form.item_name, linked_name.clone(), cx);
                         values.name = linked_name;
-                        relinked_note =
-                            format!(" Item name was not changed: {message}.");
+                        relinked_note = format!(" Item name was not changed: {message}.");
                     }
                     None => {}
                 }
@@ -4195,8 +4170,7 @@ impl PurchaseEntryView {
                 .clone()
                 .unwrap_or_else(|| "local draft store unavailable".to_string());
             let display_number = self.display_line_number(seq).unwrap_or(seq as usize);
-            self.form_error =
-                Some(format!("Line #{display_number} was not updated: {detail}"));
+            self.form_error = Some(format!("Line #{display_number} was not updated: {detail}"));
             self.status = format!(
                 "Line #{display_number} was not updated: the local save failed ({detail}). The original line and your edits are both retained; nothing was posted."
             );
@@ -5373,8 +5347,7 @@ impl PurchaseEntryView {
             if focused == self.supplier.invoice_number.read(cx).handle()
                 && !self.invoice_matches.is_empty()
             {
-                self.invoice_highlight =
-                    (self.invoice_highlight + 1) % self.invoice_matches.len();
+                self.invoice_highlight = (self.invoice_highlight + 1) % self.invoice_matches.len();
                 cx.notify();
                 return;
             }
@@ -5402,8 +5375,7 @@ impl PurchaseEntryView {
     /// it never cleared the results, so focusing the field again shows them
     /// without retyping the fragment.
     fn reopen_search_popup(&mut self, cx: &mut Context<Self>) {
-        if !self.search_checked
-            && (!self.search_results.is_empty() || self.search_error.is_some())
+        if !self.search_checked && (!self.search_results.is_empty() || self.search_error.is_some())
         {
             self.search_checked = true;
             cx.notify();

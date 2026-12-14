@@ -12,23 +12,18 @@ use jainam_inventory::supplier_validation::{GstinProgress, gstin_progress, phone
 
 impl PurchaseEntryView {
     pub(super) fn render_workspace(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        div()
-            .size_full()
-            .flex()
-            .flex_row()
-            .min_h_0()
-            .child(
-                div()
-                    .id("workspace-main")
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .child(self.workspace_navigation(cx))
-                    .children(self.render_local_db_banner(cx))
-                    .child(self.render_page_content(window, cx)),
-            )
+        div().size_full().flex().flex_row().min_h_0().child(
+            div()
+                .id("workspace-main")
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(self.workspace_navigation(cx))
+                .children(self.render_local_db_banner(cx))
+                .child(self.render_page_content(window, cx)),
+        )
     }
 
     /// The main content area shows exactly one page. Purchases keeps the
@@ -71,9 +66,12 @@ impl PurchaseEntryView {
                     )
                     .children(self.show_help.then(|| self.render_help_panel()))
                     .child(self.workspace_supplier(window, cx))
-                    .children(self.pending_duplicate_supplier.is_some().then(|| {
-                        self.render_duplicate_supplier_warning(cx)
-                    }).flatten())
+                    .children(
+                        self.pending_duplicate_supplier
+                            .is_some()
+                            .then(|| self.render_duplicate_supplier_warning(cx))
+                            .flatten(),
+                    )
                     .child(self.workspace_editor(window, cx))
                     .child(self.workspace_table(cx))
                     .child(self.workspace_totals(cx))
@@ -353,10 +351,11 @@ impl PurchaseEntryView {
                                 }),
                             )
                             .child(self.search.clone())
-                            .children(self.search_popup_visible(window, cx)
-                                .then(|| self.render_search_results(cx))
-                                .flatten()
-                                .map(search_popup),
+                            .children(
+                                self.search_popup_visible(window, cx)
+                                    .then(|| self.render_search_results(cx))
+                                    .flatten()
+                                    .map(search_popup),
                             ),
                     )
                     .child(
@@ -707,7 +706,7 @@ impl PurchaseEntryView {
                         (self.item_group == ItemGroup::Custom)
                             .then(|| compact_field("Group name", self.line_form.custom_group.clone()).w(px(130.))),
                     )
-                    .child(compact_field("Item name", self.line_form.item_name.clone()).relative().w(px(240.))
+                    .child(compact_field("Item name", self.line_form.item_name.clone()).relative().flex_1().min_w(px(300.))
                         .children(self.line_form.item_name.read(cx).handle().is_focused(window)
                             .then(||self.render_item_suggestions(cx)).flatten().map(|list|input_dropdown(list,"item-popup"))))
                     .child(compact_field("HSN · optional", self.line_form.hsn.clone()).w(px(104.)))
@@ -1069,11 +1068,7 @@ impl PurchaseEntryView {
                         .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
                             this.select_invoice(index, cx)
                         }))
-                        .child(chip(
-                            payment,
-                            theme::ink_muted(),
-                            theme::panel_alt(),
-                        ))
+                        .child(chip(payment, theme::ink_muted(), theme::panel_alt()))
                         .child(
                             div()
                                 .flex_1()
@@ -1081,9 +1076,11 @@ impl PurchaseEntryView {
                                 .truncate()
                                 .text_size(px(10.5))
                                 .text_color(theme::ink_soft())
-                                .child(bill.supplier_name.clone().unwrap_or_else(|| {
-                                    "(no party)".to_string()
-                                })),
+                                .child(
+                                    bill.supplier_name
+                                        .clone()
+                                        .unwrap_or_else(|| "(no party)".to_string()),
+                                ),
                         )
                         .child(
                             div()
@@ -1153,7 +1150,7 @@ impl PurchaseEntryView {
                                     div()
                                         .text_size(px(11.))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .truncate()
+                                        .whitespace_normal()
                                         .child(item.name.clone()),
                                 )
                                 .child(
@@ -1223,7 +1220,7 @@ impl PurchaseEntryView {
         const REMOVE_WIDTH: f32 = 38.;
         const SEQ_WIDTH: f32 = 38.;
         const BARCODE_WIDTH: f32 = 145.;
-        const ITEM_WIDTH: f32 = 240.;
+        const ITEM_WIDTH: f32 = 420.;
         const GROUP_WIDTH: f32 = 100.;
         const QTY_WIDTH: f32 = 60.;
         const RATE_WIDTH: f32 = 95.;
@@ -1323,131 +1320,137 @@ impl PurchaseEntryView {
             .flex()
             .flex_col()
             .child(header)
-            .children(self.lines.iter().rev().enumerate().map(|(row_index, line)| {
-                let tax = match line.tax_mode {
-                    TaxMode::SgstCgst => {
-                        format!("{}% + {}%", line.sgst, line.cgst)
-                    }
-                    TaxMode::Igst => format!("{}% IGST", line.igst),
-                };
-                let editing = self.edit_seq == Some(line.seq);
-                div()
-                    .flex()
-                    .h(px(ROW_HEIGHT))
-                    .items_center()
-                    .border_b_1()
-                    .border_color(theme::border())
-                    .when(editing, |this| this.bg(theme::accent_soft_2()))
-                    .child(self.clickable_cell(
-                        line.seq,
-                        "seq",
-                        EditField::Name,
-                        (row_index + 1).to_string(),
-                        SEQ_WIDTH,
-                        false,
-                        cx,
-                    ))
-                    .child(self.clickable_cell(
-                        line.seq,
-                        "barcode",
-                        EditField::Barcode,
-                        line.barcode.clone(),
-                        BARCODE_WIDTH,
-                        true,
-                        cx,
-                    ))
-                    .child(self.clickable_cell(
-                        line.seq,
-                        "item",
-                        EditField::Name,
-                        line.item_name.clone(),
-                        ITEM_WIDTH,
-                        true,
-                        cx,
-                    ))
-                    .child(self.clickable_cell(
-                        line.seq,
-                        "group",
-                        EditField::Group,
-                        line.group.clone(),
-                        GROUP_WIDTH,
-                        false,
-                        cx,
-                    ))
-                    .child(self.clickable_cell(
-                        line.seq,
-                        "qty",
-                        EditField::Qty,
-                        line.qty.clone(),
-                        QTY_WIDTH,
-                        false,
-                        cx,
-                    ))
-                    .child(self.clickable_cell(
-                        line.seq,
-                        "rate",
-                        EditField::Rate,
-                        line.rate.clone(),
-                        RATE_WIDTH,
-                        false,
-                        cx,
-                    ))
-                    .child(self.clickable_cell(
-                        line.seq,
-                        "disc",
-                        EditField::Discount,
-                        format!("{}{}", line.discount_value, line.discount_mode.suffix()),
-                        DISC_WIDTH,
-                        false,
-                        cx,
-                    ))
-                    .child(self.clickable_cell(
-                        line.seq,
-                        "tax",
-                        EditField::Tax,
-                        tax,
-                        GST_WIDTH,
-                        false,
-                        cx,
-                    ))
-                    .children(self.clickable_amount_cells(line, cx))
-                    .child(self.clickable_cell(
-                        line.seq,
-                        "mrp",
-                        EditField::Mrp,
-                        line.mrp.clone(),
-                        MRP_WIDTH,
-                        false,
-                        cx,
-                    ))
-                    .child(self.clickable_cell(
-                        line.seq,
-                        "selling",
-                        EditField::Selling,
-                        line.selling_price.clone(),
-                        SELLING_WIDTH,
-                        false,
-                        cx,
-                    ))
-                    .child(self.clickable_cell(
-                        line.seq,
-                        "hsn",
-                        EditField::Hsn,
-                        line.hsn.clone(),
-                        HSN_WIDTH,
-                        false,
-                        cx,
-                    ))
-                    .child(self.clickable_cell(
-                        line.seq,
-                        "labels",
-                        EditField::Stickers,
-                        line.stickers.clone(),
-                        LABELS_WIDTH,
-                        false,
-                        cx,
-                    ))
-            }))
+            .children(
+                self.lines
+                    .iter()
+                    .rev()
+                    .enumerate()
+                    .map(|(row_index, line)| {
+                        let tax = match line.tax_mode {
+                            TaxMode::SgstCgst => {
+                                format!("{}% + {}%", line.sgst, line.cgst)
+                            }
+                            TaxMode::Igst => format!("{}% IGST", line.igst),
+                        };
+                        let editing = self.edit_seq == Some(line.seq);
+                        div()
+                            .flex()
+                            .h(px(ROW_HEIGHT))
+                            .items_center()
+                            .border_b_1()
+                            .border_color(theme::border())
+                            .when(editing, |this| this.bg(theme::accent_soft_2()))
+                            .child(self.clickable_cell(
+                                line.seq,
+                                "seq",
+                                EditField::Name,
+                                (row_index + 1).to_string(),
+                                SEQ_WIDTH,
+                                false,
+                                cx,
+                            ))
+                            .child(self.clickable_cell(
+                                line.seq,
+                                "barcode",
+                                EditField::Barcode,
+                                line.barcode.clone(),
+                                BARCODE_WIDTH,
+                                true,
+                                cx,
+                            ))
+                            .child(self.clickable_cell(
+                                line.seq,
+                                "item",
+                                EditField::Name,
+                                line.item_name.clone(),
+                                ITEM_WIDTH,
+                                true,
+                                cx,
+                            ))
+                            .child(self.clickable_cell(
+                                line.seq,
+                                "group",
+                                EditField::Group,
+                                line.group.clone(),
+                                GROUP_WIDTH,
+                                false,
+                                cx,
+                            ))
+                            .child(self.clickable_cell(
+                                line.seq,
+                                "qty",
+                                EditField::Qty,
+                                line.qty.clone(),
+                                QTY_WIDTH,
+                                false,
+                                cx,
+                            ))
+                            .child(self.clickable_cell(
+                                line.seq,
+                                "rate",
+                                EditField::Rate,
+                                line.rate.clone(),
+                                RATE_WIDTH,
+                                false,
+                                cx,
+                            ))
+                            .child(self.clickable_cell(
+                                line.seq,
+                                "disc",
+                                EditField::Discount,
+                                format!("{}{}", line.discount_value, line.discount_mode.suffix()),
+                                DISC_WIDTH,
+                                false,
+                                cx,
+                            ))
+                            .child(self.clickable_cell(
+                                line.seq,
+                                "tax",
+                                EditField::Tax,
+                                tax,
+                                GST_WIDTH,
+                                false,
+                                cx,
+                            ))
+                            .children(self.clickable_amount_cells(line, cx))
+                            .child(self.clickable_cell(
+                                line.seq,
+                                "mrp",
+                                EditField::Mrp,
+                                line.mrp.clone(),
+                                MRP_WIDTH,
+                                false,
+                                cx,
+                            ))
+                            .child(self.clickable_cell(
+                                line.seq,
+                                "selling",
+                                EditField::Selling,
+                                line.selling_price.clone(),
+                                SELLING_WIDTH,
+                                false,
+                                cx,
+                            ))
+                            .child(self.clickable_cell(
+                                line.seq,
+                                "hsn",
+                                EditField::Hsn,
+                                line.hsn.clone(),
+                                HSN_WIDTH,
+                                false,
+                                cx,
+                            ))
+                            .child(self.clickable_cell(
+                                line.seq,
+                                "labels",
+                                EditField::Stickers,
+                                line.stickers.clone(),
+                                LABELS_WIDTH,
+                                false,
+                                cx,
+                            ))
+                    }),
+            )
             .when(self.lines.is_empty(), |this| {
                 this.child(
                     div()

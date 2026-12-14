@@ -145,9 +145,19 @@ pub fn filter_parties(query: &str, parties: &[PartySuggestion]) -> Vec<PartySugg
 pub fn filter_items(query: &str, items: &[ItemSuggestion]) -> Vec<ItemSuggestion> {
     items
         .iter()
-        .filter(|item| matches_tokens(query, &[&item.name, &item.barcode, &item.hsn, &item.group]))
+        .filter(|item| matches_item_tokens(query, item))
         .cloned()
         .collect()
+}
+
+/// Multi-word item autocomplete requires each typed term to match a distinct
+/// word prefix. A single term remains a substring search for convenient
+/// mid-word lookup. This prevents `MTG M` from reusing the M in `MTG` itself.
+fn matches_item_tokens(query: &str, item: &ItemSuggestion) -> bool {
+    jainam_inventory::storage::catalog_item_query_matches(
+        query,
+        &[&item.name, &item.barcode, &item.hsn, &item.group],
+    )
 }
 
 /// The one suggestion whose stored barcode equals `code` exactly (trimmed,
@@ -243,6 +253,61 @@ mod tests {
             identity: IdentityResolution::NewCatalogCandidate,
             from_session: true,
         }
+    }
+
+    #[test]
+    fn multi_word_item_search_uses_distinct_word_prefixes() {
+        let olympiad = item("MTG ENGLISH OLYMPIAD", "MTG-EO-01", "Books");
+        assert!(filter_items("MTG M", std::slice::from_ref(&olympiad)).is_empty());
+        assert_eq!(
+            filter_items("MTG E", std::slice::from_ref(&olympiad)).len(),
+            1
+        );
+        assert_eq!(
+            filter_items("GLISH", std::slice::from_ref(&olympiad)).len(),
+            1
+        );
+        assert_eq!(filter_items("MTG B", &[olympiad.clone()]).len(), 1);
+        assert_eq!(
+            filter_items("MTG M", &[item("MTG MATHS", "", "Books")]).len(),
+            1
+        );
+        assert_eq!(
+            filter_items("Notebook A001", &[item("Notebook", "A001", "Books")]).len(),
+            1
+        );
+        assert_eq!(
+            filter_items("blue-pen", &[item("Blue-Pen", "", "Stationery")]).len(),
+            1
+        );
+        assert_eq!(
+            filter_items("B 1", &[item("Blue-Pen", "", "Stationery")]).len(),
+            0
+        );
+    }
+
+    #[test]
+    fn session_items_use_the_same_matcher_as_catalog_suggestions() {
+        let from_session = session(
+            None,
+            "MTG MATHS",
+            "MTG-M-01",
+            "Books",
+            IdentityResolution::Unresolved,
+        );
+        let session_suggestions = session_items([from_session].into_iter());
+        assert_eq!(filter_items("MTG M", &session_suggestions).len(), 1);
+        let wrong = session_items(
+            [session(
+                None,
+                "MTG ENGLISH OLYMPIAD",
+                "MTG-EO-01",
+                "Books",
+                IdentityResolution::Unresolved,
+            )]
+            .into_iter(),
+        );
+        assert!(filter_items("MTG M", &wrong).is_empty());
     }
 
     fn session(
@@ -380,7 +445,10 @@ mod tests {
 
     #[test]
     fn exact_barcode_match_requires_the_full_stored_code() {
-        let items = vec![item("Notebook", "J100001", "Books"), item("Pen", "", "Stationery")];
+        let items = vec![
+            item("Notebook", "J100001", "Books"),
+            item("Pen", "", "Stationery"),
+        ];
 
         assert_eq!(
             exact_barcode_match("J100001", &items).map(|found| found.name),

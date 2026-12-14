@@ -1,3 +1,5 @@
+pub mod commercial;
+pub mod invoice;
 pub mod logging;
 pub mod money;
 pub mod party_save;
@@ -7,6 +9,7 @@ pub mod purchase_completion;
 #[path = "ui/purchase_entry/date.rs"]
 pub mod purchase_date;
 pub mod purchase_document;
+pub mod returns;
 pub mod sale_completion;
 pub mod sale_document;
 pub mod sale_number;

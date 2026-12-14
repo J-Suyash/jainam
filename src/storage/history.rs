@@ -54,7 +54,8 @@ pub enum HistoryStatusFilter {
 ///
 /// Date bounds are the same inclusive day-first `dd/mm/yyyy` text the entry
 /// fields use; the query is a literal, case-insensitive substring matched
-/// against the number and the party display name, where `%` and `_` are
+/// against the number, captured/live party names, and captured/current linked
+/// phone, where `%` and `_` are
 /// ordinary characters (escaped `LIKE … ESCAPE`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryFilter {
@@ -68,7 +69,8 @@ pub struct HistoryFilter {
     /// Inclusive upper bill-date bound, day-first text; `None` is an open end.
     #[serde(default)]
     pub to_date: Option<String>,
-    /// Literal, case-insensitive substring over number and party name.
+    /// Literal, case-insensitive substring over number, captured/live party
+    /// names, and current linked party phone.
     #[serde(default)]
     pub query: Option<String>,
     /// Payment method (the stored `purchase_payments.method` /
@@ -139,6 +141,9 @@ pub struct HistoryRow {
     pub status: HistoryStatus,
     /// Current (latest saved) revision of the document.
     pub revision: i64,
+    /// Revision of the most recent completed state, distinct from a newer
+    /// editable draft revision. Adjustments must reference this revision.
+    pub current_completed_revision: Option<i64>,
     /// Frozen `saved_payable` (purchases) / `saved_total` (sales) of the
     /// current revision; `None` for an unpriced draft.
     pub total: Option<String>,
@@ -184,6 +189,7 @@ fn history_branch_sql(
     payments_table: &str,
     party_column: &str,
     name_text_column: &str,
+    contact_text_column: &str,
     number_column: &str,
     total_column: &str,
     kind_literal: &str,
@@ -231,10 +237,14 @@ fn history_branch_sql(
     let text_condition = match pattern_index {
         Some(index) => format!(
             " (d.{number} COLLATE NOCASE LIKE ?{index} ESCAPE '\\'
-               OR COALESCE(p.name, d.{name_text}, '') COLLATE NOCASE LIKE ?{index} ESCAPE '\\')
+               OR d.{name_text} COLLATE NOCASE LIKE ?{index} ESCAPE '\\'
+               OR p.name COLLATE NOCASE LIKE ?{index} ESCAPE '\\'
+               OR d.{contact_text} COLLATE NOCASE LIKE ?{index} ESCAPE '\\'
+               OR p.phone COLLATE NOCASE LIKE ?{index} ESCAPE '\\')
              AND",
             number = number_column,
             name_text = name_text_column,
+            contact_text = contact_text_column,
             index = index,
         ),
         None => String::new(),
@@ -289,8 +299,9 @@ impl LocalStore {
     /// ISO `yyyy-mm-dd` text also matches); blank or unrecognised bound text
     /// silently drops that bound — the template's behavior, kept verbatim so
     /// both entry paths agree. The query is a literal, case-insensitive
-    /// substring over the number and the party display name with `%` and `_`
-    /// matched literally via `LIKE … ESCAPE '\'`. A chosen payment method
+    /// substring over the number, captured/current party names, and
+    /// captured/current party phone with `%` and `_` matched literally via
+    /// `LIKE … ESCAPE '\'`. A chosen payment method
     /// (`payment_method`) keeps only documents whose current/last completed
     /// revision has at least one active payment row (`status = 'active'`) with
     /// that method; blank or `None` places no method restriction. The match is
@@ -393,6 +404,7 @@ impl LocalStore {
                 "purchase_payments",
                 "supplier_party_id",
                 "supplier_name_text",
+                "supplier_contact_text",
                 "supplier_invoice_number",
                 "saved_payable",
                 "purchase",
@@ -412,6 +424,7 @@ impl LocalStore {
                 "sale_payments",
                 "customer_party_id",
                 "customer_name_text",
+                "customer_contact_text",
                 "sale_number",
                 "saved_total",
                 "sale",
@@ -528,6 +541,7 @@ impl LocalStore {
                 bill_date,
                 status,
                 revision,
+                current_completed_revision: completed_revision,
                 total,
                 paid,
                 balance,
@@ -1415,6 +1429,7 @@ mod tests {
             .unwrap();
         assert_eq!(row.status, HistoryStatus::Completed);
         assert_eq!(row.revision, 3);
+        assert_eq!(row.current_completed_revision, Some(2));
         // Total follows the current (edited) revision; paid/balance stay the
         // last completed revision's frozen state.
         assert_eq!(row.total, Some("500".to_owned()));
@@ -1467,10 +1482,17 @@ mod tests {
             .create_party(
                 "Alpha Traders",
                 None,
-                None,
+                Some("9876543210"),
                 None,
                 None,
                 AuditActor::default(),
+            )
+            .unwrap();
+        store
+            .connection
+            .execute(
+                "UPDATE parties SET phone = '+91 98765_43210' WHERE id = ?1",
+                [party_id.to_string()],
             )
             .unwrap();
         purchase_draft(&mut store, "A_B", "01/12/2026", "Vendor", None);
@@ -1483,6 +1505,14 @@ mod tests {
             "Alpha Traders",
             Some(party_id),
         );
+        store
+            .connection
+            .execute(
+                "UPDATE purchase_documents SET supplier_contact_text = 'Old 555% Contact'
+             WHERE supplier_invoice_number = 'P-LINKED'",
+                [],
+            )
+            .unwrap();
 
         let query = |store: &LocalStore, text: &str| {
             let mut filter = HistoryFilter::default();
@@ -1512,6 +1542,12 @@ mod tests {
         let rows = query(&store, "alpha tra");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].number, "P-LINKED");
+
+        // Both captured contact text and the live linked phone are searchable;
+        // percent/underscore retain literal substring semantics.
+        assert_eq!(query(&store, "555%")[0].number, "P-LINKED");
+        assert_eq!(query(&store, "98765_43210")[0].number, "P-LINKED");
+        assert!(query(&store, "98765X43210").is_empty());
 
         // Blank query matches everything.
         assert_eq!(query(&store, "").len(), 4);
@@ -1582,9 +1618,109 @@ mod tests {
         let sale_raw = rows.iter().find(|row| row.number == "S-RAW").unwrap();
         assert_eq!(sale_raw.party_name, Some("Delta Walk-in".to_owned()));
 
+        // Display stays live, but captured names remain discoverable too.
+        for needle in ["North Books", "Renamed"] {
+            let filter = HistoryFilter {
+                query: Some(needle.into()),
+                ..HistoryFilter::default()
+            };
+            assert_eq!(rows_of(&store, &filter).len(), 2);
+        }
+
         // Both blank resolves to None, not an empty string.
         let blank = rows.iter().find(|row| row.number == "P-BLANK").unwrap();
         assert_eq!(blank.party_name, None);
+    }
+
+    #[test]
+    fn history_sale_contact_and_phone_search_is_live_literal_and_keeps_captured_fields() {
+        let mut store = LocalStore::in_memory().unwrap();
+        let party = store
+            .create_party(
+                "Current Shop",
+                None,
+                Some("9876543210"),
+                None,
+                None,
+                AuditActor::default(),
+            )
+            .unwrap();
+        store
+            .connection
+            .execute(
+                "UPDATE parties SET phone = '080_555%' WHERE id = ?1",
+                [party.to_string()],
+            )
+            .unwrap();
+        let id = sale_draft(
+            &mut store,
+            "S-CONTACT",
+            "03/12/2026",
+            "Captured Customer",
+            Some(party),
+        );
+        store
+            .connection
+            .execute(
+                "UPDATE sale_documents SET customer_contact_text = 'Old\\Phone%_' WHERE id = ?1",
+                [id.to_string()],
+            )
+            .unwrap();
+        let matches = |needle: &str| {
+            rows_of(
+                &store,
+                &HistoryFilter {
+                    query: Some(needle.into()),
+                    ..HistoryFilter::default()
+                },
+            )
+        };
+        for needle in [
+            "captured customer",
+            "current shop",
+            "080_555%",
+            "Old\\Phone%_",
+        ] {
+            let rows = matches(needle);
+            assert_eq!(rows.len(), 1, "{needle}");
+            assert_eq!(rows[0].document_id, id);
+            assert_eq!(rows[0].current_completed_revision, None);
+        }
+        assert!(matches("080X555").is_empty());
+        store
+            .connection
+            .execute(
+                "UPDATE parties SET phone = '022-NEW' WHERE id = ?1",
+                [party.to_string()],
+            )
+            .unwrap();
+        assert!(matches("080_555%").is_empty());
+        assert_eq!(matches("022-new").len(), 1);
+        assert_eq!(matches("Old\\Phone%_").len(), 1);
+    }
+
+    #[test]
+    fn history_sale_latest_draft_retains_separate_completed_revision() {
+        let mut store = LocalStore::in_memory().unwrap();
+        let item = insert_item(&store, "History sale item", None);
+        let id = sale_draft(&mut store, "S-EDIT", "03/12/2026", "Customer", None);
+        complete_sale(&mut store, id, item, "2", "100", vec![]);
+        let loaded = store.load_sale_document(id).unwrap().unwrap();
+        let mut capture = loaded.document.capture.clone();
+        capture.lines[0].quantity = "1".into();
+        store
+            .save_sale_capture(SaveSaleCapture {
+                command_id: Uuid::new_v4(),
+                expected_revision: loaded.document.revision,
+                capture,
+                attribution: attribution(),
+            })
+            .unwrap();
+        let rows = rows_of(&store, &HistoryFilter::default());
+        let row = rows.iter().find(|row| row.document_id == id).unwrap();
+        assert_eq!(row.revision, 3);
+        assert_eq!(row.current_completed_revision, Some(2));
+        assert_eq!(row.status, HistoryStatus::Completed);
     }
 
     #[test]
