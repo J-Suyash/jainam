@@ -71,6 +71,9 @@ jobs:
           New-Item -ItemType Directory -Force $stage | Out-Null
           Copy-Item "target\release\jainam-inventory.exe" $stage
           Copy-Item "scripts\windows\ATTRIBUTION.txt" $stage
+          $notice = Join-Path $stage "ATTRIBUTION.txt"
+          Add-Content $notice "`nFira Sans (embedded UI font)`n"
+          Get-Content "invoice-resources\fonts\OFL.txt" | Add-Content $notice
           $readme = @'
           Jainam Book House — offline inventory application (purchase and sale)
 
@@ -88,7 +91,8 @@ jobs:
           Pages: Purchase entry (stock in), Sale entry (stock out), combined
           History, Ledger (supplier payable and customer receivable book), Stock
           (purchased / on hand / sold plus net-of-GST and GST-inclusive
-          valuation), and Item search (name or barcode, with movements). The
+          valuation), and Item search (name or barcode, with movements).
+          Debit returns, credit returns and credit notes are draft-only. The
           sidebar slides in from the left edge or pins open; the top tabs switch
           pages without losing drafts. Blank sale numbers are allocated as
           JBH/YY-YY/NNNNN per Indian fiscal year when the sale completes.
@@ -175,7 +179,8 @@ jobs:
           Copy-Item "target\release\jainam-sync.exe" $portable
           Copy-Item "target\release\jainam-sync-server.exe" $portable
           Copy-Item (Join-Path $env:STAGE "README-FIRST.txt") $portable
-          Copy-Item "scripts\windows\ATTRIBUTION.txt" $portable
+          Copy-Item (Join-Path $env:STAGE "ATTRIBUTION.txt") $portable
+          Copy-Item (Join-Path $env:STAGE "ATTRIBUTION.txt") $out
 
           Compress-Archive -Path (Join-Path $portable "*") -DestinationPath "$out\jainam-book-house-portable-$version.zip" -Force
           Copy-Item $env:INSTALLER "$out\jainam-book-house-setup-$version.exe"
@@ -198,7 +203,8 @@ jobs:
           [ordered]@{
             version = $version
             tag = "v$version"
-            schema_version = 7
+            schema_version = 8
+            commit = $env:GITHUB_SHA
             published_at = (Get-Date).ToUniversalTime().ToString("o")
             assets = $assets
           } | ConvertTo-Json -Depth 6 | Set-Content "$out\latest.json" -Encoding UTF8
@@ -214,15 +220,9 @@ jobs:
           Standalone executable: jainam-inventory-$version.exe.
 
           This is a native Windows build, so GPU shaders are embedded and no
-          runtime-shaders folder is required. New in this release: a combined
-          Ledger for supplier payables and customer receivables (completed
-          purchases and credit sales only), item search by name or barcode with
-          movements, purchased/on-hand/sold stock columns with clickable
-          documents, payment and fiscal-period filters in History, and fiscal-year
-          sale numbering (JBH/YY-YY/NNNNN, resetting each April) with a
-          non-consuming next-invoice preview. Also fixes a misleading completion
-          error, keeps row numbers compact 1..n, and rolls untouched dates
-          forward automatically. The database migrates to schema 7, writing a
+          runtime-shaders folder is required. This preview includes the redesigned
+          purchase and sales counters, stock overview and bill-number lookup for
+          draft returns. The database migrates to schema 8, writing a
           version-named backup first and keeping the main filename static.
 
           Limitations: not code-signed, and not manually GUI-tested on
